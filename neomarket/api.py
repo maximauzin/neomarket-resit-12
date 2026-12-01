@@ -14,6 +14,20 @@ async def handle_error(request, error):
     return JSONResponse(error.detail, status_code=error.status_code, headers=error.headers)
 
 
+async def handle_validation_error(request, error):
+    route = request.scope.get("route")
+    statuses = request.app.state.validation_statuses
+    status = statuses.get(route.name, 422) if route else 422
+    issues = [
+        {"field": ".".join(map(str, issue["loc"])), "message": issue["msg"]}
+        for issue in error.errors()
+    ]
+    return JSONResponse(
+        {"code": "INVALID_REQUEST", "message": "Request validation failed", "details": {"issues": issues}},
+        status_code=status,
+    )
+
+
 def store(request: Request):
     with request.app.state.database.transaction(write=request.method not in {"GET", "HEAD"}) as db:
         yield db

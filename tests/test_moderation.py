@@ -1,7 +1,11 @@
+from datetime import datetime, timedelta
 from uuid import uuid4
 
+import pytest
+
 from conftest import B2B, MOD, SERVICE, actor
-from neomarket.main import HARD_REASON
+from neomarket import moderation
+from neomarket.main import HARD_REASON, SOFT_REASON
 from neomarket.storage import timestamp
 
 
@@ -28,12 +32,29 @@ def test_approve_others_card_returns_403(market):
     market.approve(market.claim(), 403, actor("moderator")[1])
 
 
-def test_approve_after_edited_returns_409(market):
+def test_edited_ticket_returns_to_queue_and_can_be_approved_again(market):
     product = market.product()
     market.sku(product)
     ticket = market.claim()
     market.call("PATCH", B2B + f"/products/{product['id']}", market.seller, json={"title": "Edited"})
-    assert market.approve(ticket, 409)["code"] == "PRODUCT_CHANGED"
+    market.approve(ticket, 409)
+    pending = market.call("GET", MOD + f"/tickets/{ticket['id']}", market.moderator)
+    assert pending["status"] == "PENDING" and pending["assigned_moderator_id"] is None
+    assert pending["claimed_at"] is None and pending["claim_expires_at"] is None
+    updated = market.claim()
+    assert updated["id"] == ticket["id"] and updated["json_after"]["title"] == "Edited"
+    assert market.approve(updated)["status"] == "APPROVED"
+
+
+@pytest.mark.parametrize("action,body", [("approve", {}), ("block", {"blocking_reason_ids": [HARD_REASON]})])
+@pytest.mark.parametrize("elapsed,status", [(29, 200), (30, 409)])
+def test_decision_obeys_thirty_minute_claim(market, monkeypatch, action, body, elapsed, status):
+    market.sku(market.product())
+    ticket = market.claim()
+    claimed_at = datetime.fromisoformat(ticket["claimed_at"])
+    assert datetime.fromisoformat(ticket["claim_expires_at"]) - claimed_at == timedelta(minutes=30)
+    monkeypatch.setattr(moderation, "timestamp", lambda: (claimed_at + timedelta(minutes=elapsed)).isoformat())
+    market.call("POST", MOD + f"/tickets/{ticket['id']}/{action}", market.moderator, status, json=body)
 
 
 def test_approve_without_sku_returns_409(market):
@@ -63,6 +84,33 @@ def test_hard_block_event_carries_hard_block_true(market):
     [event] = [event for event in market.records("events") if event["event_type"] == "BLOCKED"]
     assert event["hard_block"] is True
     assert event["product_id"] == product["id"] and event["blocking_reason_id"] == HARD_REASON
+
+
+def test_hard_block_preserves_reasons_and_report_severity(market):
+    product = market.product()
+    market.sku(product)
+    ticket = market.claim()
+    path = MOD + f"/tickets/{ticket['id']}"
+    reports = [
+        {"field_path": "title", "message": "A" * 1000, "severity": "WARNING"},
+        {"field_path": "description", "message": "Incorrect", "severity": "ERROR"},
+    ]
+    body = {"blocking_reason_ids": [SOFT_REASON, HARD_REASON], "comment": "A" * 2000, "field_reports": reports}
+    for invalid in (
+        dict(body, comment="A" * 2001),
+        dict(body, field_reports=[dict(reports[0], message="A" * 1001)]),
+    ):
+        error = market.call("POST", path + "/block", market.moderator, 400, json=invalid)
+        assert error["code"] == "INVALID_REQUEST" and error["message"]
+        assert market.call("GET", path, market.moderator)["status"] == "IN_REVIEW"
+    assert not any(event["event_type"] == "BLOCKED" for event in market.records("events"))
+    assert market.call("POST", path + "/block", market.moderator, json=body)["status"] == "HARD_BLOCKED"
+    detail = market.call("GET", path, market.moderator)
+    assert detail["decision_comment"] == body["comment"] and detail["field_reports"] == reports
+    assert [reason["id"] for reason in detail["blocking_reasons"]] == body["blocking_reason_ids"]
+    [event] = [item for item in market.records("events") if item["event_type"] == "BLOCKED"]
+    assert event["blocking_reason_ids"] == body["blocking_reason_ids"]
+    assert event["moderation_field_reports"] == reports
 
 
 def test_any_modify_on_hard_blocked_returns_403(market):

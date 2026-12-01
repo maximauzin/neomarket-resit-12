@@ -9,6 +9,7 @@ from .b2b import DB, apply_decision
 from .storage import identifier, timestamp
 
 router = APIRouter(prefix="/api/v1")
+CLAIM_DURATION = timedelta(minutes=30)
 
 
 class ProductSnapshot(BaseModel):
@@ -37,12 +38,12 @@ class Claim(BaseModel):
 
 
 class Approval(BaseModel):
-    comment: str | None = None
+    comment: str | None = Field(default=None, max_length=2000)
 
 
 class Report(BaseModel):
     field_path: str
-    message: str
+    message: str = Field(max_length=1000)
     severity: Literal["INFO", "WARNING", "ERROR"] = "ERROR"
 
 
@@ -71,15 +72,12 @@ def receive_product(db, event):
     current_time = timestamp()
     if not ticket:
         ticket = dict(id=identifier(), product_id=product_id, created_at=current_time, revision=0)
-    active_claim = ticket.get("status") == "IN_REVIEW"
     ticket.update(
         seller_id=payload["seller_id"], category_id=payload.get("category_id"),
         kind="EDIT" if event_type == "PRODUCT_EDITED" else "CREATE",
-        status="IN_REVIEW" if active_claim else "PENDING",
-        queue_priority=payload.get("queue_priority", 3),
-        assigned_moderator_id=ticket.get("assigned_moderator_id") if active_claim else None,
-        claimed_at=ticket.get("claimed_at") if active_claim else None,
-        claim_expires_at=ticket.get("claim_expires_at") if active_claim else None,
+        status="PENDING", queue_priority=payload.get("queue_priority", 3),
+        assigned_moderator_id=None, claimed_at=None, claim_expires_at=None, claimed_revision=None,
+        decision_comment=None, blocking_reasons=[], field_reports=[],
         decision_at=None, updated_at=current_time, revision=ticket["revision"] + 1,
         json_before=payload.get("json_before"), json_after=payload["json_after"],
     )
@@ -93,7 +91,18 @@ def ticket_response(ticket, *, with_content=False):
               "created_at", "updated_at")
     if with_content:
         fields += ("json_before", "json_after")
-    return {field: ticket[field] for field in fields}
+    response = {field: ticket[field] for field in fields}
+    if ticket["status"] == "IN_REVIEW":
+        response["claim_expires_at"] = claim_deadline(ticket).isoformat()
+    if with_content:
+        response.update(blocking_reasons=ticket.get("blocking_reasons", []),
+                        decision_comment=ticket.get("decision_comment"),
+                        field_reports=ticket.get("field_reports", []))
+    return response
+
+
+def claim_deadline(ticket):
+    return datetime.fromisoformat(ticket["claimed_at"]) + CLAIM_DURATION
 
 
 @router.post("/b2b/events", status_code=202, dependencies=[Depends(service)])
@@ -115,7 +124,8 @@ def claim(request: Request, db: DB, body: Claim = Claim()):
     now = instant.isoformat()
     choices = []
     for ticket in db.all("tickets"):
-        if ticket["status"] == "IN_REVIEW" and ticket["claim_expires_at"] > now:
+        if (ticket["status"] == "IN_REVIEW" and claim_deadline(ticket) > instant
+                and ticket["revision"] == ticket["claimed_revision"]):
             if ticket["assigned_moderator_id"] == moderator:
                 return ticket_response(ticket, with_content=True)
             continue
@@ -130,7 +140,7 @@ def claim(request: Request, db: DB, body: Claim = Claim()):
         return Response(status_code=204)
     ticket = min(choices, key=lambda item: (item["queue_priority"], item["created_at"], item["id"]))
     ticket.update(status="IN_REVIEW", assigned_moderator_id=moderator, claimed_at=now,
-                  claim_expires_at=(instant + timedelta(minutes=15)).isoformat(),
+                  claim_expires_at=(instant + CLAIM_DURATION).isoformat(),
                   claimed_revision=ticket["revision"], updated_at=now)
     db.save("tickets", ticket["id"], ticket)
     return ticket_response(ticket, with_content=True)
@@ -140,7 +150,7 @@ def review_ticket(db, ticket_id, moderator):
     ticket = db.get("tickets", ticket_id)
     if not ticket:
         fail(404, "NOT_FOUND", "Ticket not found")
-    if ticket["status"] != "IN_REVIEW" or ticket["claim_expires_at"] <= timestamp():
+    if ticket["status"] != "IN_REVIEW" or claim_deadline(ticket) <= datetime.fromisoformat(timestamp()):
         fail(409, "INVALID_STATUS", "Ticket is no longer in review")
     if ticket["assigned_moderator_id"] != moderator:
         fail(403, "FORBIDDEN", "Ticket belongs to another moderator")
@@ -149,19 +159,28 @@ def review_ticket(db, ticket_id, moderator):
     return ticket
 
 
-def decide(db, ticket, moderator, comment, reason=None, reports=()):
+def decide(db, ticket, moderator, comment, reasons=(), reports=()):
+    reason = max(reasons, key=lambda item: item["hard_block"], default=None)
     hard = bool(reason and reason["hard_block"])
     now = timestamp()
     ticket.update(status="HARD_BLOCKED" if hard else "BLOCKED" if reason else "APPROVED",
-                  decision_at=now, updated_at=now)
+                  decision_at=now, updated_at=now, decision_comment=comment,
+                  blocking_reasons=list(reasons), field_reports=list(reports))
+    b2b_reports = [
+        {"field_name": report["field_path"], "comment": report["message"]}
+        for report in reports
+    ]
     decision = dict(
         idempotency_key=identifier(), product_id=ticket["product_id"],
         moderator_id=moderator, moderator_comment=comment, hard_block=hard,
         event_type="BLOCKED" if reason else "MODERATED", occurred_at=now,
-        blocking_reason_id=reason["id"] if reason else None, field_reports=list(reports),
+        blocking_reason_id=reason["id"] if reason else None, field_reports=b2b_reports,
     )
     db.save("tickets", ticket["id"], ticket)
-    db.save("events", decision["idempotency_key"], decision)
+    db.save("events", decision["idempotency_key"], dict(
+        decision, blocking_reason_ids=[item["id"] for item in reasons],
+        moderation_field_reports=list(reports),
+    ))
     apply_decision(db, decision)
     return ticket_response(ticket)
 
@@ -208,9 +227,8 @@ def block(ticket_id: str, body: Block, request: Request, db: DB):
     reasons = [db.get("reasons", key) for key in dict.fromkeys(body.blocking_reason_ids)]
     if any(not reason or not reason["is_active"] for reason in reasons):
         fail(400, "INVALID_REASON", "Select active blocking reasons")
-    reason = max(reasons, key=lambda item: item["hard_block"])
-    reports = [dict(field_name=report.field_path, comment=report.message) for report in body.field_reports]
-    return decide(db, ticket, moderator, body.comment, reason, reports)
+    reports = [report.model_dump() for report in body.field_reports]
+    return decide(db, ticket, moderator, body.comment, reasons, reports)
 
 
 @router.get("/blocking-reasons")
