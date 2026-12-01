@@ -3,12 +3,12 @@ from datetime import datetime, timedelta, timezone
 from typing import Annotated, Literal
 from uuid import UUID
 
-from fastapi import APIRouter, HTTPException, Query, Request
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 
 from . import b2b
-from .api import attributes, fail, page, principal
+from .api import attributes, fail, page, principal, service
 from .b2b import DB, InventoryItem
 from .storage import identifier, timestamp
 
@@ -26,7 +26,7 @@ class LocalB2B:
 
 
 class Quantity(BaseModel):
-    quantity: int = Field(ge=0)
+    quantity: int = Field(ge=1)
 
 
 class Address(BaseModel):
@@ -57,12 +57,67 @@ class OrderItemSnapshot(InventoryItem):
 class Checkout(BaseModel):
     address_id: str
     payment_method_id: str
-    comment: str | None = None
+    comment: str | None = Field(default=None, max_length=1000)
     items_snapshot: list[OrderItemSnapshot] | None = None
 
 
 class Cancellation(BaseModel):
-    reason: str | None = None
+    reason: str | None = Field(default=None, max_length=500)
+
+
+class EventProductRef(BaseModel):
+    product_id: str
+
+
+class EventSkuStock(EventProductRef):
+    sku_id: str
+    available_quantity: int = Field(ge=0)
+
+
+class B2BEvent(BaseModel):
+    event_type: Literal["PRODUCT_BLOCKED", "PRODUCT_HARD_BLOCKED", "SKU_OUT_OF_STOCK", "SKU_BACK_IN_STOCK"]
+    idempotency_key: str = Field(min_length=1)
+    occurred_at: datetime
+    payload: dict
+
+
+def receive_b2b_event(db, event):
+    key = event["idempotency_key"]
+    if db.get("b2c_inbox", key):
+        return
+    db.save("b2c_inbox", key, event)
+    payload = event["payload"]
+    if event["event_type"] in {"SKU_OUT_OF_STOCK", "SKU_BACK_IN_STOCK"}:
+        previous = db.get("b2c_stock_events", payload["sku_id"])
+        instant = datetime.fromisoformat(event["occurred_at"])
+        if not previous or instant >= datetime.fromisoformat(previous["occurred_at"]):
+            db.save("b2c_stock_events", payload["sku_id"], event)
+        return
+
+    sku_ids = {sku["id"] for sku in db.all("skus") if sku["product_id"] == payload["product_id"]}
+    for cart_key, cart in db.items("carts"):
+        remaining = {
+            sku_id: item for sku_id, item in cart["items"].items()
+            if sku_id not in sku_ids and item.get("product_id") != payload["product_id"]
+        }
+        if len(remaining) != len(cart["items"]):
+            cart["items"] = remaining
+            save_cart(db, cart_key, cart)
+
+
+@router.post("/b2b/events", status_code=202, dependencies=[Depends(service)])
+def b2b_event(body: B2BEvent, db: DB):
+    schema = EventSkuStock if body.event_type.startswith("SKU_") else EventProductRef
+    try:
+        payload = schema.model_validate(body.payload).model_dump()
+    except ValueError:
+        fail(422, "INVALID_PAYLOAD", "Invalid B2B event payload")
+    if body.occurred_at.tzinfo is None:
+        fail(422, "INVALID_PAYLOAD", "Event timestamp must contain a time zone")
+    if db.get("b2c_inbox", body.idempotency_key):
+        fail(409, "DUPLICATE_EVENT", "B2B event already received")
+    receive_b2b_event(db, dict(body.model_dump(mode="json"), payload=payload))
+    return Response(status_code=202)
 
 
 def session_id(request):
@@ -78,27 +133,38 @@ def cart_key(request):
     return "guest:" + session_id(request)
 
 
+def available_stock(db, sku):
+    event = db.get("b2c_stock_events", sku["id"])
+    if event and event["payload"]["available_quantity"] == 0:
+        return 0
+    return sku["active_quantity"]
+
+
 def item_view(db, entry):
     sku = db.get("skus", entry["sku_id"])
     if not sku:
         return dict(entry, available_quantity=0, is_available=False,
                     unavailable_reason="PRODUCT_DELETED")
     product = db.get("products", sku["product_id"])
-    quantity = sku["active_quantity"]
+    quantity = available_stock(db, sku)
     reason = None
     if not product or product["deleted"]:
         reason = "PRODUCT_DELETED"
+    elif product["status"] == "ON_MODERATION":
+        reason = "ON_MODERATION"
     elif product["status"] != "MODERATED":
         reason = "PRODUCT_BLOCKED"
     elif quantity < entry["quantity"]:
         reason = "OUT_OF_STOCK" if not quantity else "QUANTITY_REDUCED"
     price = b2b.final_price(sku)
-    return dict(entry, product_id=sku["product_id"], product_title=product["title"] if product else None,
+    item = dict(entry, product_id=sku["product_id"], product_title=product["title"] if product else None,
                 name=sku["name"], sku_code=sku["article"],
                 unit_price=price, line_total=price * entry["quantity"],
-                available_quantity=quantity if reason not in {"PRODUCT_DELETED", "PRODUCT_BLOCKED"} else 0,
-                is_available=reason is None, unavailable_reason=reason,
-                image=sku["images"][0] if sku["images"] else None)
+                available_quantity=quantity if b2b.published(product) else 0,
+                is_available=reason is None, unavailable_reason=reason)
+    if sku["images"]:
+        item["image"] = sku["images"][0]
+    return item
 
 
 def load_cart(db, key):
@@ -112,7 +178,8 @@ def save_cart(db, key, cart):
 
 def cart_view(db, cart):
     items = [item_view(db, item) for item in cart["items"].values()]
-    return dict(cart, items=items, items_count=sum(item["quantity"] for item in items),
+    metadata = {key: cart[key] for key in ("id", "updated_at") if cart.get(key) is not None}
+    return dict(metadata, items=items, items_count=sum(item["quantity"] for item in items),
                 subtotal=sum(item["line_total"] for item in items if item["is_available"]),
                 is_valid=all(item["is_available"] for item in items))
 
@@ -123,8 +190,10 @@ def validate_cart(db, cart, snapshot=None):
     expected = {item.sku_id: item.unit_price for item in snapshot} if snapshot is not None else {}
     for item in view["items"]:
         if not item["is_available"]:
-            issues.append({"sku_id": item["sku_id"], "type": item["unavailable_reason"],
-                           "message": "SKU is unavailable for the requested quantity",
+            reason = item["unavailable_reason"]
+            issues.append({"sku_id": item["sku_id"], "type": "PRODUCT_BLOCKED" if reason == "ON_MODERATION" else reason,
+                           "message": "Product is being reviewed" if reason == "ON_MODERATION"
+                           else "SKU is unavailable for the requested quantity",
                            "old_value": item["quantity"], "new_value": item["available_quantity"]})
         old_price = expected.get(item["sku_id"], item["unit_price_at_add"])
         if item["is_available"] and old_price != item["unit_price"]:
@@ -133,12 +202,14 @@ def validate_cart(db, cart, snapshot=None):
     return {"is_valid": not issues, "cart": view, "issues": issues}
 
 
-def ensure_session_stock(db, sku_id, quantity):
+def ensure_session_stock(db, sku_id, quantity, *, unavailable_status=409):
     sku = db.get("skus", sku_id)
     product = sku and db.get("products", sku["product_id"])
     if not product or product["deleted"]:
         fail(404, "NOT_FOUND", "SKU not found")
-    if product["status"] != "MODERATED" or sku["active_quantity"] < quantity:
+    if not b2b.published(product):
+        fail(unavailable_status, "SKU_UNAVAILABLE", "Product is unavailable")
+    if available_stock(db, sku) < quantity:
         fail(409, "SKU_UNAVAILABLE", "SKU is unavailable for the requested quantity")
     return sku
 
@@ -159,7 +230,7 @@ def add_item(body: InventoryItem, request: Request, db: DB):
     cart = load_cart(db, key)
     current = cart["items"].get(body.sku_id)
     quantity = body.quantity + (current["quantity"] if current else 0)
-    sku = ensure_session_stock(db, body.sku_id, quantity)
+    sku = ensure_session_stock(db, body.sku_id, quantity, unavailable_status=404)
     price = b2b.final_price(sku)
     cart["items"][body.sku_id] = dict(
         (current or {}), sku_id=body.sku_id, quantity=quantity, unit_price_at_add=price,
@@ -176,13 +247,10 @@ def update_item(sku_id: str, body: Quantity, request: Request, db: DB):
     cart = load_cart(db, key)
     if sku_id not in cart["items"]:
         fail(404, "NOT_FOUND", "Cart item not found")
-    if body.quantity:
-        sku = ensure_session_stock(db, sku_id, body.quantity)
-        price = b2b.final_price(sku)
-        cart["items"][sku_id].update(quantity=body.quantity, unit_price_at_add=price,
-                                     unit_price=price, line_total=price * body.quantity)
-    else:
-        del cart["items"][sku_id]
+    sku = ensure_session_stock(db, sku_id, body.quantity)
+    price = b2b.final_price(sku)
+    cart["items"][sku_id].update(quantity=body.quantity, unit_price_at_add=price,
+                                 unit_price=price, line_total=price * body.quantity)
     save_cart(db, key, cart)
     return cart_view(db, cart)
 
@@ -331,6 +399,34 @@ def set_status(order, status, reason=None):
     order["status_history"].append({"status": status, "changed_at": timestamp(), "reason": reason})
 
 
+def order_view(order):
+    return dict(
+        order,
+        address={key: value for key, value in order["address"].items() if value is not None},
+        payment_method={key: value for key, value in order["payment_method"].items() if value is not None},
+    )
+
+
+def snapshot_issues(cart, items):
+    snapshot = b2b.item_quantities(items)
+    expected = {key: item["quantity"] for key, item in cart["items"].items()}
+    changed = [
+        {"sku_id": sku_id, "type": "QUANTITY_REDUCED", "message": "Cart quantity changed",
+         "old_value": snapshot.get(sku_id, 0), "new_value": expected.get(sku_id, 0)}
+        for sku_id in dict.fromkeys([*snapshot, *expected])
+        if snapshot.get(sku_id) != expected.get(sku_id)
+    ]
+    if len(snapshot) != len(items) and not changed:
+        seen = set()
+        for item in items:
+            if item.sku_id in seen:
+                changed.append({"sku_id": item.sku_id, "type": "QUANTITY_REDUCED",
+                                "message": "SKU occurs more than once in the cart snapshot"})
+                break
+            seen.add(item.sku_id)
+    return changed
+
+
 @router.post("/orders", status_code=201)
 def checkout(body: Checkout, request: Request, db: DB):
     buyer = principal(request, "buyer")
@@ -345,24 +441,32 @@ def checkout(body: Checkout, request: Request, db: DB):
     if existing and existing["expires_at"] > instant.isoformat():
         if existing["payload"] != payload:
             fail(409, "IDEMPOTENCY_CONFLICT", "Idempotency key was used with a different request")
-        return owned(db, "orders", existing["id"], buyer)
+        return order_view(owned(db, "orders", existing["id"], buyer))
     address = owned(db, "addresses", body.address_id, buyer)
     payment = owned(db, "payments", body.payment_method_id, buyer)
     cart = load_cart(db, "buyer:" + buyer)
     if not cart["items"]:
         fail(400, "EMPTY_CART", "Cart is empty")
-    if body.items_snapshot is not None:
-        snapshot = {item.sku_id: item.quantity for item in body.items_snapshot}
-        expected = {item["sku_id"]: item["quantity"] for item in cart["items"].values()}
-        if snapshot != expected or len(snapshot) != len(body.items_snapshot):
-            fail(409, "CART_CHANGED", "Cart items changed")
     validation = validate_cart(db, cart, body.items_snapshot)
+    if body.items_snapshot is not None:
+        changed = snapshot_issues(cart, body.items_snapshot)
+        if changed:
+            return JSONResponse(dict(validation, is_valid=False, issues=changed), status_code=422)
+    shortages = [
+        {"sku_id": item["sku_id"], "requested": item["quantity"],
+         "available": item["available_quantity"],
+         "reason": "OUT_OF_STOCK" if item["available_quantity"] == 0 else "INSUFFICIENT_STOCK"}
+        for item in validation["cart"]["items"]
+        if item["unavailable_reason"] in {"OUT_OF_STOCK", "QUANTITY_REDUCED"}
+    ]
+    if shortages:
+        fail(409, "RESERVE_FAILED", "Could not reserve all items", failed_items=shortages)
     if not validation["is_valid"]:
         return JSONResponse(validation, status_code=422)
     items = [
         {field: item[field] for field in ("sku_id", "product_id", "product_title", "name", "sku_code", "quantity",
                                          "unit_price", "line_total")}
-        | {"image_url": item["image"]["url"] if item["image"] else None}
+        | {"image_url": item["image"]["url"] if "image" in item else None}
         for item in validation["cart"]["items"]
     ]
     order_id, now = identifier(), timestamp()
@@ -391,7 +495,7 @@ def checkout(body: Checkout, request: Request, db: DB):
         "id": order_id, "payload": payload, "expires_at": (instant + timedelta(hours=1)).isoformat(),
     })
     db.remove("carts", "buyer:" + buyer)
-    return order
+    return order_view(order)
 
 
 @router.get("/orders")
@@ -399,14 +503,14 @@ def orders(request: Request, db: DB, status: str | None = None,
            limit: Annotated[int, Query(ge=1, le=100)] = 20,
            offset: Annotated[int, Query(ge=0)] = 0):
     buyer = principal(request, "buyer")
-    items = [order for order in db.all("orders") if order["buyer_id"] == buyer
+    items = [order_view(order) for order in db.all("orders") if order["buyer_id"] == buyer
              and (status is None or order["status"] == status)]
     return page(sorted(items, key=lambda order: order["created_at"], reverse=True), limit, offset)
 
 
 @router.get("/orders/{order_id}")
 def order_details(order_id: str, request: Request, db: DB):
-    return owned(db, "orders", order_id, principal(request, "buyer"))
+    return order_view(owned(db, "orders", order_id, principal(request, "buyer")))
 
 
 def cancel_order(db, order, gateway, reason):
@@ -431,4 +535,5 @@ def cancel(order_id: str, request: Request, db: DB, body: Cancellation = Cancell
     order = owned(db, "orders", order_id, principal(request, "buyer"))
     if order["status"] not in {"CREATED", "PAID", "ASSEMBLING", "DELIVERING"}:
         fail(409, "CANCEL_NOT_ALLOWED", "This order cannot be cancelled", current_status=order["status"])
-    return cancel_order(db, order, request.app.state.b2b, order["cancel_reason"] or body.reason)
+    order = cancel_order(db, order, request.app.state.b2b, order["cancel_reason"] or body.reason)
+    return order_view(order)

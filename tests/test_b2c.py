@@ -2,11 +2,11 @@ from uuid import uuid4
 
 import pytest
 
-from conftest import B2C, actor
+from conftest import B2B, B2C, SERVICE, actor
 from neomarket.api import fail
 from neomarket.b2c import B2BUnavailable, LocalB2B
 from neomarket.main import retry_pending
-from test_b2b import decision, quantities
+from test_b2b import decision, quantities, stock_request
 
 
 def test_add_sku_increments_quantity_if_already_in_cart(market):
@@ -25,12 +25,47 @@ def test_get_cart_enriched_with_b2b_data(market):
     assert item["image"]["url"] == sku["images"][0]["url"]
 
 
-def test_unavailable_sku_shown_with_reason(market):
+@pytest.mark.parametrize("hard", [False, True])
+def test_blocking_removes_items_from_buyer_and_guest_carts(market, hard):
+    product, sku = market.listing()
+    _, other_sku = market.listing()
+    guest = {"X-Session-Id": str(uuid4())}
+    market.add_cart(sku)
+    market.add_cart(other_sku)
+    market.add_cart(sku, headers=guest)
+    decision(market, product, hard=hard)
+    [item] = market.call("GET", B2C + "/cart", market.buyer)["items"]
+    assert item["sku_id"] == other_sku["id"]
+    assert market.call("GET", B2C + "/cart", guest)["items"] == []
+
+
+def test_product_under_review_stays_in_cart_with_distinct_reason(market):
     product, sku = market.listing()
     market.add_cart(sku)
-    decision(market, product)
+    market.call("PATCH", B2B + f"/products/{product['id']}", market.seller, json={"title": "Changed"})
     [item] = market.call("GET", B2C + "/cart", market.buyer)["items"]
-    assert not item["is_available"] and item["unavailable_reason"] == "PRODUCT_BLOCKED"
+    assert not item["is_available"] and item["unavailable_reason"] == "ON_MODERATION"
+    validation = market.call("POST", B2C + "/cart/validate", market.buyer)
+    assert not validation["is_valid"]
+    assert validation["issues"][0]["type"] == "PRODUCT_BLOCKED"
+
+
+def test_cart_quantity_validation_empty_response_and_add_errors(market):
+    path = B2C + "/cart"
+    buyer = market.buyer
+    expected = {"items": [], "items_count": 0, "subtotal": 0, "is_valid": True}
+    assert market.call("GET", path, buyer) == expected
+    product, sku = market.listing()
+    market.add_cart(sku, 2)
+    market.call("PATCH", path + f"/items/{sku['id']}", buyer, 422, json={"quantity": 0})
+    assert market.call("GET", path, buyer)["items_count"] == 2
+    market.call("POST", path + "/items", buyer, 409, json={"sku_id": sku["id"], "quantity": 4})
+    error = market.call("POST", path + "/items", buyer, 400, json={"sku_id": sku["id"]})
+    assert error["code"] == "INVALID_REQUEST" and error["message"]
+    decision(market, product)
+    market.call("POST", path + "/items", buyer, 404, json={"sku_id": sku["id"], "quantity": 1})
+    market.call("DELETE", path, buyer, 204)
+    assert market.call("GET", path, buyer) == expected
 
 
 def test_guest_cart_merged_on_login(market):
@@ -108,6 +143,15 @@ def test_sku_without_stock_is_shown_as_unavailable(market):
     assert not variant["is_available"] and variant["available_quantity"] == 0
 
 
+def test_last_available_unit_can_disappear_from_catalog_without_hiding_details(market):
+    product, sku = market.listing(stock=1)
+    market.call("POST", B2B + "/inventory/reserve", SERVICE, json=stock_request((sku, 1)))
+    assert market.call("GET", B2C + "/catalog/products")["items"] == []
+    detail = market.call("GET", B2C + f"/catalog/products/{product['id']}")
+    assert not detail["has_stock"]
+    assert detail["skus"][0]["available_quantity"] == 0
+
+
 def order_setup(market):
     _, sku = market.listing()
     market.add_cart(sku, 2)
@@ -118,12 +162,42 @@ def test_checkout_creates_paid_order_with_fixed_prices(market):
     sku, details = order_setup(market)
     order = market.checkout(details)
     assert order["status"] == "PAID" and order["total"] == 1800
+    assert "region" not in order["address"] and "card_last4" not in order["payment_method"]
     with market.app.state.database.transaction() as db:
         db.save("skus", sku["id"], dict(db.get("skus", sku["id"]), price=1000))
     view = market.call("GET", B2C + f"/orders/{order['id']}", market.buyer)
     assert view["items"][0]["unit_price"] == 900
     assert market.call("GET", B2C + "/cart", market.buyer)["items"] == []
     assert quantities(market, sku) == (3, 2)
+
+
+def test_checkout_changed_snapshot_and_long_comment_leave_cart_intact(market):
+    sku, details = order_setup(market)
+    snapshot = [{"sku_id": sku["id"], "quantity": 1, "unit_price": 900}]
+    validation = market.checkout(dict(details, items_snapshot=snapshot), status=422)
+    assert not validation["is_valid"]
+    assert validation["cart"]["items_count"] == 2 and validation["issues"][0]["sku_id"] == sku["id"]
+    error = market.checkout(dict(details, comment="A" * 1001), status=400)
+    assert error["code"] == "INVALID_REQUEST" and error["message"]
+    assert quantities(market, sku) == (5, 0)
+    assert market.records("orders") == [] and market.records("reservations") == []
+    assert market.checkout(dict(details, comment="A" * 1000))["comment"] == "A" * 1000
+
+
+def test_checkout_same_snapshot_with_insufficient_stock_returns_failed_skus(market):
+    _, first = market.listing()
+    _, second = market.listing()
+    for sku in (first, second):
+        market.add_cart(sku, 2)
+    market.stock(second, 1)
+    snapshot = [{"sku_id": sku["id"], "quantity": 2, "unit_price": 900} for sku in (first, second)]
+    error = market.checkout(dict(market.checkout_details(), items_snapshot=snapshot), status=409)
+    assert error["code"] == "RESERVE_FAILED"
+    assert error["details"]["failed_items"] == [{
+        "sku_id": second["id"], "requested": 2, "available": 1, "reason": "INSUFFICIENT_STOCK",
+    }]
+    assert quantities(market, first) == (5, 0) and quantities(market, second) == (1, 0)
+    assert market.records("orders") == [] and market.records("reservations") == []
 
 
 def test_partial_reserve_failure_returns_409(market, monkeypatch):
@@ -173,6 +247,8 @@ def test_cancel_paid_order_transitions_to_cancelled(market):
     sku, _, path = order_to_cancel(market)
     result = market.call("POST", path, market.buyer, json={"reason": "Changed mind"})
     assert result["status"] == "CANCELLED" and result["cancel_reason"] == "Changed mind"
+    assert "region" not in result["address"]
+    assert "card_last4" not in result["payment_method"] and "card_brand" not in result["payment_method"]
     market.call("POST", path, market.buyer, 409)
     assert quantities(market, sku) == (5, 0)
 

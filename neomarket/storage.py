@@ -29,6 +29,12 @@ class Store:
         )
         return [json.loads(row[0]) for row in rows]
 
+    def items(self, collection):
+        rows = self.connection.execute(
+            "SELECT id, data FROM records WHERE collection = ? ORDER BY id", (collection,)
+        )
+        return [(key, json.loads(data)) for key, data in rows]
+
     def save(self, collection, key, data):
         self.connection.execute(
             """INSERT INTO records (collection, id, data) VALUES (?, ?, ?)

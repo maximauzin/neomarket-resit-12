@@ -1,6 +1,8 @@
 from uuid import uuid4
 
-from conftest import B2B, SERVICE, actor
+import pytest
+
+from conftest import B2B, B2C, SERVICE, actor
 from neomarket.main import DEFAULT_CATEGORY, HARD_REASON, SOFT_REASON
 from neomarket.storage import timestamp
 
@@ -16,10 +18,18 @@ def test_seller_id_taken_from_jwt(market):
     assert market.product(seller_id=str(uuid4()))["seller_id"] == market.seller_id
 
 
-def test_missing_images_returns_400(market):
-    result = market.call("POST", B2B + "/products", market.seller, 400,
-                         json={"title": "A", "description": "B", "category_id": DEFAULT_CATEGORY})
-    assert result["code"] == "IMAGES_REQUIRED"
+@pytest.mark.parametrize("images", [{}, {"images": []}])
+def test_create_product_accepts_no_images(market, images):
+    result = market.call("POST", B2B + "/products", market.seller, 201,
+                         json={"title": "A", "description": "B" * 5000, "category_id": DEFAULT_CATEGORY} | images)
+    assert result["images"] == []
+
+
+@pytest.mark.parametrize("invalid", [{"title": ""}, {"description": "B" * 5001}])
+def test_create_product_invalid_body_uses_error_schema(market, invalid):
+    result = market.call("POST", B2B + "/products", market.seller, 422,
+                         json={"title": "A", "description": "B", "category_id": DEFAULT_CATEGORY} | invalid)
+    assert result["code"] == "INVALID_REQUEST" and result["message"]
 
 
 def test_missing_category_returns_400(market):
@@ -72,18 +82,23 @@ def test_add_sku_to_hard_blocked_returns_403(market):
                 json={"product_id": product["id"], "name": "Variant", "price": 0})
 
 
-def test_missing_image_returns_400(market):
+@pytest.mark.parametrize("images", [{}, {"images": []}, {"images": [{"url": "https://example.com/sku.png", "ordering": -1}]}])
+def test_create_sku_accepts_optional_images_and_signed_ordering(market, images):
     product = market.product()
-    market.call("POST", B2B + "/skus", market.seller, 400,
-                json={"product_id": product["id"], "name": "Variant", "price": 0})
+    data = {"product_id": product["id"], "name": "Variant", "price": 0}
+    error = market.call("POST", B2B + "/skus", market.seller, 422, json=dict(data, price=-1))
+    assert error["code"] == "INVALID_REQUEST" and error["message"]
+    sku = market.call("POST", B2B + "/skus", market.seller, 201, json=data | images)
+    assert [image["ordering"] for image in sku["images"]] == [-1] * len(images.get("images", []))
+    assert market.get_product(product)["status"] == "ON_MODERATION"
 
 
-def decision(market, product, *, hard=False, approve=False, key=None):
+def decision(market, product, *, hard=False, approve=False, key=None, **changes):
     report = {"field_name": "title", "comment": "Update title"}
     data = {"product_id": product["id"], "event_type": "MODERATED" if approve else "BLOCKED",
             "hard_block": hard, "idempotency_key": key or str(uuid4()), "occurred_at": timestamp(),
             "blocking_reason_id": HARD_REASON if hard else SOFT_REASON,
-            "moderator_comment": "Review complete", "field_reports": [report]}
+            "moderator_comment": "Review complete", "field_reports": [report]} | changes
     market.call("POST", B2B + "/moderation/events", SERVICE, 204, json=data)
     return data
 
@@ -99,9 +114,10 @@ def test_get_moderated_product_returns_full_payload(market):
 
 def test_get_blocked_product_returns_blocking_reason_and_field_reports(market):
     product, _ = market.listing()
-    decision(market, product)
+    decision(market, product, moderator_comment=None)
     view = market.get_product(product)
     assert view["blocking_reason"]["id"] == SOFT_REASON
+    assert view["blocking_reason"]["comment"] == ""
     assert view["field_reports"][0]["field_name"] == "title"
 
 
@@ -111,6 +127,17 @@ def test_get_others_product_returns_404(market):
 
 def test_get_nonexistent_returns_404(market):
     market.get_product({"id": str(uuid4())}, 404)
+
+
+def test_catalog_accepts_deep_object_with_repeated_values(market):
+    first, _ = market.listing(images=[], characteristics=[{"name": "brand", "value": "apple"}])
+    second, _ = market.listing(characteristics=[{"name": "brand", "value": "samsung"}])
+    market.listing(characteristics=[{"name": "brand", "value": "other"}])
+    result = market.call("GET", B2B + "/public/products", SERVICE,
+                         params=[("filters[brand]", "apple"), ("filters[brand]", "samsung")])
+    assert {item["id"]: item["cover_image"] for item in result["items"]} == {
+        first["id"]: None, second["id"]: second["images"][0]["url"],
+    }
 
 
 def test_catalog_returns_moderated_in_stock_products(market):
@@ -185,11 +212,22 @@ def test_idempotent_reserve_returns_200_without_double_deduction(market):
     assert quantities(market, sku) == (3, 2)
 
 
-def test_sku_out_of_stock_event_emitted(market):
-    _, sku = market.listing()
-    market.call("POST", B2B + "/inventory/reserve", SERVICE, json=stock_request((sku, 5)))
-    [event] = [event for event in market.records("events") if event["event_type"] == "SKU_OUT_OF_STOCK"]
-    assert event["payload"]["sku_id"] == sku["id"]
+def test_sku_out_of_stock_event_reaches_b2c_and_unreserve_restores_stock(market):
+    product, sku = market.listing()
+    market.add_cart(sku)
+    request = stock_request((sku, 5))
+    market.call("POST", B2B + "/inventory/reserve", SERVICE, json=request)
+    [received] = market.records("b2c_inbox")
+    assert received["event_type"] == "SKU_OUT_OF_STOCK"
+    assert received["payload"] == {"sku_id": sku["id"], "product_id": product["id"], "available_quantity": 0}
+    [item] = market.call("GET", B2C + "/cart", market.buyer)["items"]
+    assert item["unavailable_reason"] == "OUT_OF_STOCK"
+    market.call("POST", B2C + "/b2b/events", SERVICE, 409, json=received)
+    market.call("POST", B2B + "/inventory/unreserve", SERVICE, json={
+        "order_id": request["order_id"], "items": request["items"],
+    })
+    [item] = market.call("GET", B2C + "/cart", market.buyer)["items"]
+    assert item["is_available"]
 
 
 def test_unreserve_restores_quantities(market):
@@ -215,6 +253,17 @@ def test_blocked_soft_saves_field_reports(market):
     product, _ = market.listing()
     event = decision(market, product)
     assert market.get_product(product)["field_reports"][0]["comment"] == event["field_reports"][0]["comment"]
+
+
+def test_moderation_event_accepts_null_field_reports_and_validates_body(market):
+    product, _ = market.listing()
+    path = B2B + "/moderation/events"
+    error = market.call("POST", path, SERVICE, 400, json={
+        "event_type": "BLOCKED", "product_id": product["id"], "idempotency_key": str(uuid4()),
+    })
+    assert error["code"] == "INVALID_REQUEST" and error["message"]
+    decision(market, product, field_reports=None)
+    assert market.get_product(product)["field_reports"] == []
 
 
 def test_blocked_hard_sets_terminal_status(market):

@@ -16,7 +16,7 @@ DB = Annotated[object, Depends(store, scope="function")]
 
 class Image(BaseModel):
     url: str = Field(min_length=1)
-    ordering: int = Field(default=0, ge=0)
+    ordering: int = 0
 
 
 class Characteristic(BaseModel):
@@ -26,7 +26,7 @@ class Characteristic(BaseModel):
 
 class ProductCreate(BaseModel):
     title: str = Field(min_length=1, max_length=255)
-    description: str = Field(min_length=1)
+    description: str = Field(min_length=1, max_length=5000)
     category_id: str | None = None
     slug: str | None = None
     images: list[Image] = Field(default_factory=list)
@@ -92,7 +92,7 @@ class Decision(BaseModel):
     moderator_comment: str | None = None
     blocking_reason_id: str | None = None
     hard_block: bool = False
-    field_reports: list[FieldReport] = Field(default_factory=list)
+    field_reports: list[FieldReport] | None = None
     occurred_at: str
 
 
@@ -114,7 +114,11 @@ def seller_product(db, seller, product_id, *, modify=False):
 
 
 def seller_view(db, product):
-    data = {key: value for key, value in product.items() if key not in {"sku_ids", "revision"}}
+    data = {key: value for key, value in product.items()
+            if key not in {"sku_ids", "revision", "blocking_reason_id", "moderator_comment"}}
+    if data["blocking_reason"]:
+        reason = data["blocking_reason"]
+        data["blocking_reason"] = dict(reason, comment=reason.get("comment") or "")
     return dict(data, skus=product_skus(db, product))
 
 
@@ -153,8 +157,6 @@ def check_category(db, category_id):
 def create_product(body: ProductCreate, request: Request, db: DB):
     seller = principal(request, "seller")
     check_category(db, body.category_id)
-    if not body.images:
-        fail(400, "IMAGES_REQUIRED", "At least one image is required")
     key, now = identifier(), timestamp()
     data = body.model_dump()
     slug = body.slug or re.sub(r"[^\w]+", "-", body.title.lower()).strip("-") or "product"
@@ -210,8 +212,6 @@ def delete_product(product_id: str, request: Request, db: DB):
 @router.post("/skus", status_code=201)
 def create_sku(body: SKUCreate, request: Request, db: DB):
     product = seller_product(db, principal(request, "seller"), body.product_id, modify=True)
-    if not body.images:
-        fail(400, "IMAGES_REQUIRED", "At least one SKU image is required")
     if body.discount > body.price:
         fail(400, "INVALID_DISCOUNT", "Discount exceeds price")
     needs_review = product["status"] in {"MODERATED", "BLOCKED"}
@@ -279,8 +279,12 @@ def delete_sku(sku_id: str, request: Request, db: DB):
     publish_product(db, "PRODUCT_EDITED", product, previous)
 
 
+def published(product):
+    return product and not product["deleted"] and product["status"] == "MODERATED"
+
+
 def visible(db, product):
-    return product and not product["deleted"] and product["status"] == "MODERATED" and any(
+    return published(product) and any(
         sku["active_quantity"] > 0 for sku in product_skus(db, product)
     )
 
@@ -330,20 +334,29 @@ def filter_values(data):
 
 
 @router.get("/public/products", dependencies=service_only)
-def public_products(db: DB, category_id: str | None = None, search: str | None = None,
+def public_products(request: Request, db: DB, category_id: str | None = None, search: str | None = None,
                     min_price: Annotated[int | None, Query(ge=0)] = None,
                     max_price: Annotated[int | None, Query(ge=0)] = None,
                     seller_id: str | None = None, filters: str | None = None,
                     sort: str = "created_desc", limit: Annotated[int, Query(ge=1, le=100)] = 20,
                     offset: Annotated[int, Query(ge=0)] = 0):
     try:
-        selected = filter_values(json.loads(filters)) if filters else None
+        selected = filter_values(json.loads(filters)) if filters else {}
     except ValueError:
         fail(400, "INVALID_FILTERS", "Invalid filter JSON")
+    prefix = "filters["
+    params = request.query_params
+    selected.update(filter_values({
+        key[len(prefix):-1]: params.getlist(key)
+        for key in params if key.startswith(prefix) and key.endswith("]")
+    }))
     products = service_catalog(db, category_id=category_id, search=search,
         min_price=min_price, max_price=max_price, seller_id=seller_id, filters=selected, sort=sort)
-    items = [{key: p[key] for key in ("id", "title", "slug", "status", "category_id",
-              "min_price", "created_at")} | {"cover_image": p["images"][0]["url"]} for p in products]
+    items = [
+        {key: p[key] for key in ("id", "title", "slug", "status", "category_id", "min_price", "created_at")}
+        | {"cover_image": p["images"][0]["url"] if p["images"] else None}
+        for p in products
+    ]
     return page(items, limit, offset)
 
 
@@ -356,7 +369,7 @@ def batch_products(body: ProductIDs, db: DB):
 @router.get("/public/products/{product_id}", dependencies=service_only)
 def public_product(product_id: str, db: DB):
     product = db.get("products", product_id)
-    if not visible(db, product):
+    if not published(product) or not product["sku_ids"]:
         fail(404, "NOT_FOUND", "Product not found")
     return public_view(db, product)
 
@@ -375,6 +388,12 @@ def item_quantities(items):
     for item in items:
         quantities[item.sku_id] += item.quantity
     return dict(quantities)
+
+
+def publish_to_b2c(db, event_type, payload):
+    from .b2c import receive_b2b_event
+
+    receive_b2b_event(db, db.event(event_type, payload))
 
 
 def reserve_stock(db, order_id, key, items):
@@ -406,7 +425,9 @@ def reserve_stock(db, order_id, key, items):
         sku["updated_at"] = now
         db.save("skus", sku_id, sku)
         if sku["active_quantity"] == 0:
-            db.event("SKU_OUT_OF_STOCK", {"sku_id": sku_id, "product_id": sku["product_id"]})
+            publish_to_b2c(db, "SKU_OUT_OF_STOCK", {
+                "sku_id": sku_id, "product_id": sku["product_id"], "available_quantity": 0,
+            })
     response = {"order_id": order_id, "status": "RESERVED", "reserved_at": now}
     db.save("reservations", order_id, {"status": "RESERVED", "quantities": quantities, "response": response})
     db.save("reservation_keys", key, {"order_id": order_id})
@@ -423,10 +444,16 @@ def release_stock(db, order_id, items):
     now = timestamp()
     for sku_id, quantity in quantities.items():
         sku = db.get("skus", sku_id)
+        was_out_of_stock = sku["active_quantity"] == 0
         sku["active_quantity"] += quantity
         sku["reserved_quantity"] -= quantity
         sku["updated_at"] = now
         db.save("skus", sku_id, sku)
+        if was_out_of_stock:
+            publish_to_b2c(db, "SKU_BACK_IN_STOCK", {
+                "sku_id": sku_id, "product_id": sku["product_id"],
+                "available_quantity": sku["active_quantity"],
+            })
     response = {"order_id": order_id, "status": "UNRESERVED", "processed_at": now}
     db.save("reservations", order_id, dict(reservation, status="UNRESERVED", response=response))
     return response
@@ -463,12 +490,16 @@ def apply_decision(db, event):
         reason = db.get("reasons", reason_id) or {"title": reason_id}
         product.update(status="HARD_BLOCKED" if event["hard_block"] else "BLOCKED",
             blocked=True, blocking_reason={"id": reason_id, "title": reason["title"],
-            "comment": event.get("moderator_comment")}, blocking_reason_id=reason_id,
-            field_reports=event.get("field_reports", []), moderator_comment=event.get("moderator_comment"))
+            "comment": event.get("moderator_comment") or ""}, blocking_reason_id=reason_id,
+            field_reports=event.get("field_reports") or [], moderator_comment=event.get("moderator_comment"))
         event_type = "PRODUCT_BLOCKED"
     product["updated_at"] = timestamp()
     db.save("products", product["id"], product)
-    db.event(event_type, {"product_id": product["id"], "hard_block": product["status"] == "HARD_BLOCKED"})
+    payload = {"product_id": product["id"], "hard_block": product["status"] == "HARD_BLOCKED"}
+    if event_type == "PRODUCT_BLOCKED":
+        publish_to_b2c(db, event_type, payload)
+    else:
+        db.event(event_type, payload)
 
 
 @router.post("/moderation/events", status_code=204, dependencies=service_only)
