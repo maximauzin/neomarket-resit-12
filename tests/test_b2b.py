@@ -11,6 +11,7 @@ def test_create_product_returns_201_with_created_status(market):
     product = market.product()
     assert product["status"] == "CREATED"
     assert product["skus"] == []
+    assert product["blocking_reason_id"] is None and product["moderator_comment"] is None
     assert market.records("tickets") == []
 
 
@@ -32,12 +33,14 @@ def test_create_product_invalid_body_uses_error_schema(market, invalid):
     assert result["code"] == "INVALID_REQUEST" and result["message"]
 
 
-def test_missing_category_returns_400(market):
-    result = market.call("POST", B2B + "/products", market.seller, 400, json={"title": "A", "description": "B"})
-    assert result["code"] == "INVALID_CATEGORY"
+@pytest.mark.parametrize("category", [{}, {"category_id": "invalid"}])
+def test_missing_or_malformed_category_returns_422(market, category):
+    result = market.call("POST", B2B + "/products", market.seller, 422,
+                         json={"title": "A", "description": "B"} | category)
+    assert result["code"] == "INVALID_REQUEST"
 
 
-def test_invalid_category_id_returns_400(market):
+def test_unknown_category_id_returns_400(market):
     market.call("POST", B2B + "/products", market.seller, 400,
                 json={"title": "A", "description": "B", "category_id": str(uuid4())})
 
@@ -82,7 +85,7 @@ def test_add_sku_to_hard_blocked_returns_403(market):
                 json={"product_id": product["id"], "name": "Variant", "price": 0})
 
 
-@pytest.mark.parametrize("images", [{}, {"images": []}, {"images": [{"url": "https://example.com/sku.png", "ordering": -1}]}])
+@pytest.mark.parametrize("images", [{}, {"images": []}, {"images": [{"url": "", "ordering": -1}]}])
 def test_create_sku_accepts_optional_images_and_signed_ordering(market, images):
     product = market.product()
     data = {"product_id": product["id"], "name": "Variant", "price": 0}
@@ -91,6 +94,12 @@ def test_create_sku_accepts_optional_images_and_signed_ordering(market, images):
     sku = market.call("POST", B2B + "/skus", market.seller, 201, json=data | images)
     assert [image["ordering"] for image in sku["images"]] == [-1] * len(images.get("images", []))
     assert market.get_product(product)["status"] == "ON_MODERATION"
+
+
+def test_malformed_and_unknown_product_ids_have_different_errors(market):
+    data = {"name": "Variant", "price": 0}
+    market.call("POST", B2B + "/skus", market.seller, 422, json=dict(data, product_id="invalid"))
+    market.call("POST", B2B + "/skus", market.seller, 404, json=dict(data, product_id=str(uuid4())))
 
 
 def decision(market, product, *, hard=False, approve=False, key=None, **changes):
@@ -264,6 +273,22 @@ def test_moderation_event_accepts_null_field_reports_and_validates_body(market):
     assert error["code"] == "INVALID_REQUEST" and error["message"]
     decision(market, product, field_reports=None)
     assert market.get_product(product)["field_reports"] == []
+
+
+@pytest.mark.parametrize("invalid", [
+    {"product_id": "invalid"}, {"idempotency_key": "invalid"}, {"occurred_at": "yesterday"},
+    {"occurred_at": 123}, {"hard_block": "false"}, {"moderator_id": "invalid"},
+    {"blocking_reason_id": None}, {"blocking_reason_id": "invalid"},
+    {"field_reports": [{"field_name": "title", "comment": "Review", "sku_id": "invalid"}]},
+])
+def test_invalid_moderation_event_never_enters_inbox(market, invalid):
+    product, _ = market.listing()
+    original = decision(market, product, hard=True)
+    before = market.records("b2b_inbox")
+    event = dict(original, idempotency_key=str(uuid4())) | invalid
+    result = market.call("POST", B2B + "/moderation/events", SERVICE, 400, json=event)
+    assert result["code"] == "INVALID_REQUEST"
+    assert market.records("b2b_inbox") == before
 
 
 def test_blocked_hard_sets_terminal_status(market):

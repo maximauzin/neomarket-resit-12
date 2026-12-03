@@ -1,5 +1,7 @@
+import re
 from datetime import datetime, timedelta, timezone
 from typing import Literal
+from uuid import UUID
 
 from fastapi import APIRouter, Depends, Request, Response
 from pydantic import BaseModel, Field
@@ -45,11 +47,17 @@ class Report(BaseModel):
     field_path: str
     message: str = Field(max_length=1000)
     severity: Literal["INFO", "WARNING", "ERROR"] = "ERROR"
+    sku_id: UUID | None = None
 
 
 class Block(Approval):
     blocking_reason_ids: list[str] = Field(min_length=1)
     field_reports: list[Report] = Field(default_factory=list)
+
+
+def ticket_for_product(db, product_id):
+    index = db.get("ticket_index", product_id)
+    return db.get("tickets", index["id"]) if index else None
 
 
 def receive_product(db, event):
@@ -58,8 +66,7 @@ def receive_product(db, event):
         return
     db.save("moderation_inbox", key, event)
     product_id = payload["product_id"]
-    index = db.get("ticket_index", product_id)
-    ticket = db.get("tickets", index["id"]) if index else None
+    ticket = ticket_for_product(db, product_id)
     if event_type == "PRODUCT_DELETED":
         if ticket:
             db.remove("tickets", ticket["id"])
@@ -68,6 +75,8 @@ def receive_product(db, event):
     if ticket and ticket["status"] == "HARD_BLOCKED":
         return
     if ticket and event_type == "PRODUCT_CREATED":
+        return
+    if not ticket and event_type == "PRODUCT_EDITED":
         return
     current_time = timestamp()
     if not ticket:
@@ -159,6 +168,17 @@ def review_ticket(db, ticket_id, moderator):
     return ticket
 
 
+def seller_report(ticket, report):
+    field_path = report["field_path"]
+    sku_id = report.get("sku_id")
+    if sku_id is None and (match := re.match(r"^(?:\$\.)?skus\[(\d+)\](?:\.|\[|$)", field_path)):
+        skus = ticket["json_after"].get("skus", [])
+        index = int(match[1])
+        if index < len(skus):
+            sku_id = skus[index]["id"]
+    return {"field_name": field_path, "comment": report["message"], "sku_id": sku_id}
+
+
 def decide(db, ticket, moderator, comment, reasons=(), reports=()):
     reason = max(reasons, key=lambda item: item["hard_block"], default=None)
     hard = bool(reason and reason["hard_block"])
@@ -166,10 +186,7 @@ def decide(db, ticket, moderator, comment, reasons=(), reports=()):
     ticket.update(status="HARD_BLOCKED" if hard else "BLOCKED" if reason else "APPROVED",
                   decision_at=now, updated_at=now, decision_comment=comment,
                   blocking_reasons=list(reasons), field_reports=list(reports))
-    b2b_reports = [
-        {"field_name": report["field_path"], "comment": report["message"]}
-        for report in reports
-    ]
+    b2b_reports = [seller_report(ticket, report) for report in reports]
     decision = dict(
         idempotency_key=identifier(), product_id=ticket["product_id"],
         moderator_id=moderator, moderator_comment=comment, hard_block=hard,
@@ -227,7 +244,7 @@ def block(ticket_id: str, body: Block, request: Request, db: DB):
     reasons = [db.get("reasons", key) for key in dict.fromkeys(body.blocking_reason_ids)]
     if any(not reason or not reason["is_active"] for reason in reasons):
         fail(400, "INVALID_REASON", "Select active blocking reasons")
-    reports = [report.model_dump() for report in body.field_reports]
+    reports = [report.model_dump(mode="json", exclude_none=True) for report in body.field_reports]
     return decide(db, ticket, moderator, body.comment, reasons, reports)
 
 

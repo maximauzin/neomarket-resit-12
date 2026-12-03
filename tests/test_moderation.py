@@ -46,6 +46,19 @@ def test_edited_ticket_returns_to_queue_and_can_be_approved_again(market):
     assert market.approve(updated)["status"] == "APPROVED"
 
 
+def test_adding_sku_after_claim_invalidates_review_and_updates_snapshot(market):
+    product = market.product()
+    first = market.sku(product)
+    ticket = market.claim()
+    second = market.sku(product)
+    market.approve(ticket, 409)
+    updated = market.claim()
+    assert updated["id"] == ticket["id"]
+    assert [sku["id"] for sku in updated["json_before"]["skus"]] == [first["id"]]
+    assert [sku["id"] for sku in updated["json_after"]["skus"]] == [first["id"], second["id"]]
+    assert market.approve(updated)["status"] == "APPROVED"
+
+
 @pytest.mark.parametrize("action,body", [("approve", {}), ("block", {"blocking_reason_ids": [HARD_REASON]})])
 @pytest.mark.parametrize("elapsed,status", [(29, 200), (30, 409)])
 def test_decision_obeys_thirty_minute_claim(market, monkeypatch, action, body, elapsed, status):
@@ -120,6 +133,21 @@ def test_any_modify_on_hard_blocked_returns_403(market):
         market.call("DELETE", B2B + path, market.seller, 403)
 
 
+def test_seller_receives_explicit_and_snapshot_sku_reports(market):
+    product = market.product()
+    first, second = market.sku(product), market.sku(product)
+    ticket = market.claim()
+    reports = [
+        {"field_path": "title", "message": "Product title"},
+        {"field_path": "sku_price", "sku_id": first["id"], "message": "First variant price"},
+        {"field_path": "skus[1].images[0]", "message": "Second variant image"},
+    ]
+    market.call("POST", MOD + f"/tickets/{ticket['id']}/block", market.moderator,
+                json={"blocking_reason_ids": [SOFT_REASON], "field_reports": reports})
+    seller_reports = market.get_product(product)["field_reports"]
+    assert [r["sku_id"] for r in seller_reports] == [None, first["id"], second["id"]]
+
+
 def test_edited_event_on_hard_blocked_is_ignored(market):
     product, _, _, _ = block_product(market)
     before = market.records("tickets")
@@ -130,5 +158,6 @@ def test_edited_event_on_hard_blocked_is_ignored(market):
 def test_deleted_event_removes_hard_blocked(market):
     product, _, ticket, _ = block_product(market)
     incoming(market, product, "PRODUCT_DELETED")
+    incoming(market, product, "PRODUCT_EDITED", seller_id=market.seller_id, json_after={"title": "Late edit"})
     market.call("GET", MOD + f"/tickets/{ticket['id']}", market.moderator, 404)
     market.call("POST", MOD + "/queue/claim", market.moderator, 204)
