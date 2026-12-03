@@ -62,10 +62,24 @@ def test_cart_quantity_validation_empty_response_and_add_errors(market):
     market.call("POST", path + "/items", buyer, 409, json={"sku_id": sku["id"], "quantity": 4})
     error = market.call("POST", path + "/items", buyer, 400, json={"sku_id": sku["id"]})
     assert error["code"] == "INVALID_REQUEST" and error["message"]
+    market.call("POST", path + "/items", buyer, 400, json={"sku_id": "invalid", "quantity": 1})
+    market.call("POST", path + "/items", buyer, 404, json={"sku_id": str(uuid4()), "quantity": 1})
     decision(market, product)
     market.call("POST", path + "/items", buyer, 404, json={"sku_id": sku["id"], "quantity": 1})
     market.call("DELETE", path, buyer, 204)
     assert market.call("GET", path, buyer) == expected
+
+
+def test_partial_stock_is_visible_but_cart_still_needs_validation(market):
+    _, sku = market.listing()
+    market.add_cart(sku, 3)
+    market.stock(sku, 1)
+    cart = market.call("GET", B2C + "/cart", market.buyer)
+    [item] = cart["items"]
+    assert item["is_available"] and item["available_quantity"] == 1
+    assert item["unavailable_reason"] == "QUANTITY_REDUCED" and not cart["is_valid"]
+    validation = market.call("POST", B2C + "/cart/validate", market.buyer)
+    assert validation["issues"][0]["type"] == "QUANTITY_REDUCED"
 
 
 def test_guest_cart_merged_on_login(market):
@@ -152,6 +166,17 @@ def test_last_available_unit_can_disappear_from_catalog_without_hiding_details(m
     assert detail["skus"][0]["available_quantity"] == 0
 
 
+def test_buyer_card_normalizes_image_ordering_without_changing_b2b(market):
+    image = {"url": "https://example.com/image.png", "ordering": -5}
+    product = market.product(images=[image])
+    market.sku(product, images=[image, {"url": ""}])
+    market.approve(market.claim())
+    view = market.call("GET", B2C + f"/catalog/products/{product['id']}")
+    assert [img["ordering"] for img in view["images"]] == [0]
+    assert [img["ordering"] for img in view["skus"][0]["images"]] == [0]
+    assert market.get_product(product)["images"][0]["ordering"] == -5
+
+
 def order_setup(market):
     _, sku = market.listing()
     market.add_cart(sku, 2)
@@ -198,6 +223,49 @@ def test_checkout_same_snapshot_with_insufficient_stock_returns_failed_skus(mark
     }]
     assert quantities(market, first) == (5, 0) and quantities(market, second) == (1, 0)
     assert market.records("orders") == [] and market.records("reservations") == []
+
+
+def test_checkout_empty_cart_with_nonempty_snapshot_returns_cart_validation(market):
+    sku, details = order_setup(market)
+    market.call("DELETE", B2C + "/cart", market.buyer, 204)
+    assert market.checkout(details, status=400)["code"] == "EMPTY_CART"
+    snapshot = [{"sku_id": sku["id"], "quantity": 2, "unit_price": 900}]
+    validation = market.checkout(dict(details, items_snapshot=snapshot), status=422)
+    assert not validation["is_valid"] and not validation["cart"]["items"]
+    assert validation["issues"][0]["sku_id"] == sku["id"]
+
+
+def test_checkout_reports_changed_price_even_when_stock_is_zero(market):
+    sku, details = order_setup(market)
+    market.stock(sku, 0)
+    with market.app.state.database.transaction() as db:
+        db.save("skus", sku["id"], dict(db.get("skus", sku["id"]), price=1000))
+    snapshot = [{"sku_id": sku["id"], "quantity": 2, "unit_price": 900}]
+    validation = market.checkout(dict(details, items_snapshot=snapshot), status=422)
+    assert {issue["type"] for issue in validation["issues"]} == {"PRICE_CHANGED", "OUT_OF_STOCK"}
+
+
+@pytest.mark.parametrize("target, reason", [("products", "PRODUCT_DELETED"), ("skus", "SKU_NOT_FOUND")])
+def test_checkout_reports_reservation_failure_for_deleted_product_or_sku(market, target, reason):
+    product, sku = market.listing()
+    market.add_cart(sku)
+    key = product["id"] if target == "products" else sku["id"]
+    market.call("DELETE", B2B + f"/{target}/{key}", market.seller, 204)
+    snapshot = [{"sku_id": sku["id"], "quantity": 1, "unit_price": 900}]
+    result = market.checkout(dict(market.checkout_details(), items_snapshot=snapshot), status=409)
+    assert result["code"] == "RESERVE_FAILED"
+    assert result["details"]["failed_items"][0]["reason"] == reason
+
+
+def test_cart_and_checkout_use_replenished_stock_after_out_of_stock_event(market):
+    _, sku = market.listing(stock=2)
+    market.add_cart(sku, 2)
+    market.call("POST", B2B + "/inventory/reserve", SERVICE, json=stock_request((sku, 2)))
+    assert market.call("GET", B2C + "/cart", market.buyer)["items"][0]["available_quantity"] == 0
+    market.stock(sku, 7)
+    assert market.add_cart(sku)["items"][0]["available_quantity"] == 5
+    market.call("PATCH", B2C + f"/cart/items/{sku['id']}", market.buyer, json={"quantity": 4})
+    assert market.checkout(market.checkout_details())["items"][0]["quantity"] == 4
 
 
 def test_partial_reserve_failure_returns_409(market, monkeypatch):
@@ -251,6 +319,18 @@ def test_cancel_paid_order_transitions_to_cancelled(market):
     assert "card_last4" not in result["payment_method"] and "card_brand" not in result["payment_method"]
     market.call("POST", path, market.buyer, 409)
     assert quantities(market, sku) == (5, 0)
+
+
+def test_cancel_serializes_legacy_address_within_schema_limits(market):
+    _, order, path = order_to_cancel(market)
+    long_city = "A" * 201
+    with market.app.state.database.transaction() as db:
+        stored = db.get("orders", order["id"])
+        stored["address"].update(city=long_city, recipient_phone="invalid")
+        db.save("orders", order["id"], stored)
+    address = market.call("POST", path, market.buyer)["address"]
+    assert address["city"] == long_city[:200] and "recipient_phone" not in address
+    assert market.records("orders")[0]["address"]["city"] == long_city
 
 
 def test_unreserve_failure_transitions_to_cancel_pending(market, monkeypatch):

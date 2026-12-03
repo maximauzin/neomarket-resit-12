@@ -2,9 +2,10 @@ import json
 import re
 from collections import Counter
 from typing import Annotated, Literal
+from uuid import UUID
 
 from fastapi import APIRouter, Depends, Query, Request, Response
-from pydantic import BaseModel, Field
+from pydantic import AwareDatetime, BaseModel, Field, StrictBool, field_validator, model_validator
 
 from .api import attributes, fail, page, principal, service, store
 from .storage import identifier, timestamp
@@ -15,7 +16,7 @@ DB = Annotated[object, Depends(store, scope="function")]
 
 
 class Image(BaseModel):
-    url: str = Field(min_length=1)
+    url: str
     ordering: int = 0
 
 
@@ -27,7 +28,7 @@ class Characteristic(BaseModel):
 class ProductCreate(BaseModel):
     title: str = Field(min_length=1, max_length=255)
     description: str = Field(min_length=1, max_length=5000)
-    category_id: str | None = None
+    category_id: UUID
     slug: str | None = None
     images: list[Image] = Field(default_factory=list)
     characteristics: list[Characteristic] = Field(default_factory=list)
@@ -41,11 +42,11 @@ class ProductUpdate(BaseModel):
 
 
 class SKUCreate(BaseModel):
-    product_id: str
+    product_id: UUID
     name: str = Field(min_length=1, max_length=255)
     price: int = Field(ge=0)
     discount: int = Field(default=0, ge=0)
-    cost_price: int | None = Field(default=None, ge=0)
+    cost_price: int | None = None
     article: str | None = None
     images: list[Image] = Field(default_factory=list)
     characteristics: list[Characteristic] = Field(default_factory=list)
@@ -80,20 +81,33 @@ class Reserve(InventoryOrder):
 
 class FieldReport(BaseModel):
     field_name: str
-    sku_id: str | None = None
+    sku_id: UUID | None = None
     comment: str
 
 
 class Decision(BaseModel):
-    idempotency_key: str = Field(min_length=1)
-    product_id: str
+    idempotency_key: UUID
+    product_id: UUID
     event_type: Literal["MODERATED", "BLOCKED"]
-    moderator_id: str | None = None
+    moderator_id: UUID | None = None
     moderator_comment: str | None = None
-    blocking_reason_id: str | None = None
-    hard_block: bool = False
+    blocking_reason_id: UUID | None = None
+    hard_block: StrictBool = False
     field_reports: list[FieldReport] | None = None
-    occurred_at: str
+    occurred_at: AwareDatetime
+
+    @field_validator("occurred_at", mode="before")
+    @classmethod
+    def require_date_time_string(cls, value):
+        if not isinstance(value, str):
+            raise ValueError("Expected a date-time string")
+        return value
+
+    @model_validator(mode="after")
+    def require_blocking_reason(self):
+        if self.event_type == "BLOCKED" and self.blocking_reason_id is None:
+            raise ValueError("Blocking reason is required")
+        return self
 
 
 def stamped(items):
@@ -113,10 +127,14 @@ def seller_product(db, seller, product_id, *, modify=False):
     return product
 
 
-def seller_view(db, product):
-    data = {key: value for key, value in product.items()
-            if key not in {"sku_ids", "revision", "blocking_reason_id", "moderator_comment"}}
-    if data["blocking_reason"]:
+def seller_view(db, product, *, detail=True):
+    excluded = {"sku_ids", "revision"}
+    if detail:
+        excluded.update(("blocking_reason_id", "moderator_comment"))
+    else:
+        excluded.update(("blocked", "blocking_reason", "field_reports"))
+    data = {key: value for key, value in product.items() if key not in excluded}
+    if data.get("blocking_reason"):
         reason = data["blocking_reason"]
         data["blocking_reason"] = dict(reason, comment=reason.get("comment") or "")
     return dict(data, skus=product_skus(db, product))
@@ -156,9 +174,9 @@ def check_category(db, category_id):
 @router.post("/products", status_code=201)
 def create_product(body: ProductCreate, request: Request, db: DB):
     seller = principal(request, "seller")
-    check_category(db, body.category_id)
+    data = body.model_dump(mode="json")
+    check_category(db, data["category_id"])
     key, now = identifier(), timestamp()
-    data = body.model_dump()
     slug = body.slug or re.sub(r"[^\w]+", "-", body.title.lower()).strip("-") or "product"
     if body.slug and any(p["slug"] == body.slug for p in db.all("products")):
         fail(409, "SLUG_EXISTS", "Product slug is already in use")
@@ -169,7 +187,7 @@ def create_product(body: ProductCreate, request: Request, db: DB):
         status="CREATED", deleted=False, blocked=False, blocking_reason=None,
         blocking_reason_id=None, moderator_comment=None, field_reports=[], sku_ids=[], revision=0,
     ))
-    return seller_view(db, product)
+    return seller_view(db, product, detail=False)
 
 
 @router.get("/products/{product_id}")
@@ -211,13 +229,18 @@ def delete_product(product_id: str, request: Request, db: DB):
 
 @router.post("/skus", status_code=201)
 def create_sku(body: SKUCreate, request: Request, db: DB):
-    product = seller_product(db, principal(request, "seller"), body.product_id, modify=True)
+    from .moderation import ticket_for_product
+
+    data = body.model_dump(mode="json")
+    product_id = data["product_id"]
+    product = seller_product(db, principal(request, "seller"), product_id, modify=True)
     if body.discount > body.price:
         fail(400, "INVALID_DISCOUNT", "Discount exceeds price")
     needs_review = product["status"] in {"MODERATED", "BLOCKED"}
-    previous = public_view(db, product) if needs_review else None
+    ticket = ticket_for_product(db, product_id) if product["status"] == "ON_MODERATION" else None
+    resets_claim = ticket is not None and ticket["status"] == "IN_REVIEW"
+    previous = public_view(db, product) if needs_review or resets_claim else None
     key, now = identifier(), timestamp()
-    data = body.model_dump()
     sku = db.save("skus", key, dict(data, id=key, created_at=now, updated_at=now,
         article=body.article or key, images=stamped(data["images"]),
         characteristics=stamped(data["characteristics"]), stock_quantity=0,
@@ -227,11 +250,14 @@ def create_sku(body: SKUCreate, request: Request, db: DB):
     product["updated_at"] = now
     if first or needs_review:
         product["status"] = "ON_MODERATION"
-    db.save("products", body.product_id, product)
+    db.save("products", product_id, product)
     if first:
         publish_product(db, "PRODUCT_CREATED", product)
-    elif needs_review:
+    elif needs_review or resets_claim:
         publish_product(db, "PRODUCT_EDITED", product, previous)
+    elif ticket is not None and ticket["status"] == "PENDING":
+        ticket.update(json_after=public_view(db, product), updated_at=now, revision=ticket["revision"] + 1)
+        db.save("tickets", ticket["id"], ticket)
     return sku
 
 
@@ -470,6 +496,9 @@ def unreserve(body: InventoryOrder, db: DB):
 
 
 def apply_decision(db, event):
+    reason_id = event.get("blocking_reason_id")
+    if event["event_type"] == "BLOCKED" and not reason_id:
+        fail(400, "REASON_REQUIRED", "Blocking reason is required")
     key = event["idempotency_key"]
     if db.get("b2b_inbox", key):
         return
@@ -484,9 +513,6 @@ def apply_decision(db, event):
                        blocking_reason_id=None, field_reports=[], moderator_comment=None)
         event_type = "PRODUCT_AVAILABLE"
     else:
-        reason_id = event.get("blocking_reason_id")
-        if not reason_id:
-            fail(400, "REASON_REQUIRED", "Blocking reason is required")
         reason = db.get("reasons", reason_id) or {"title": reason_id}
         product.update(status="HARD_BLOCKED" if event["hard_block"] else "BLOCKED",
             blocked=True, blocking_reason={"id": reason_id, "title": reason["title"],
@@ -504,5 +530,5 @@ def apply_decision(db, event):
 
 @router.post("/moderation/events", status_code=204, dependencies=service_only)
 def moderation_event(body: Decision, db: DB):
-    apply_decision(db, body.model_dump())
+    apply_decision(db, body.model_dump(mode="json"))
     return Response(status_code=204)
