@@ -2,7 +2,7 @@ import re
 import sqlite3
 from datetime import datetime, timedelta, timezone
 from typing import Annotated, Literal
-from urllib.parse import urlsplit
+from urllib.parse import urljoin, urlsplit
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
@@ -62,7 +62,8 @@ class Payment(BaseModel):
     is_default: bool = False
 
 
-class OrderItemSnapshot(InventoryItem):
+class OrderItemSnapshot(Quantity):
+    sku_id: UUID
     unit_price: int = Field(ge=0)
 
 
@@ -145,7 +146,7 @@ def cart_key(request):
     return "guest:" + session_id(request)
 
 
-def item_view(db, entry):
+def item_view(db, entry, base_url):
     sku = db.get("skus", entry["sku_id"])
     if not sku:
         return dict(entry, available_quantity=0, is_available=False,
@@ -167,7 +168,7 @@ def item_view(db, entry):
                 unit_price=price, line_total=price * entry["quantity"],
                 available_quantity=quantity if b2b.published(product) else 0,
                 is_available=reason in {None, "QUANTITY_REDUCED"}, unavailable_reason=reason)
-    images = buyer_images(sku["images"])
+    images = buyer_images(sku["images"], base_url)
     if images:
         item["image"] = images[0]
     return item
@@ -182,18 +183,18 @@ def save_cart(db, key, cart):
     db.save("carts", key, cart)
 
 
-def cart_view(db, cart):
-    items = [item_view(db, item) for item in cart["items"].values()]
+def cart_view(db, cart, base_url):
+    items = [item_view(db, item, base_url) for item in cart["items"].values()]
     metadata = {key: cart[key] for key in ("id", "updated_at") if cart.get(key) is not None}
     return dict(metadata, items=items, items_count=sum(item["quantity"] for item in items),
                 subtotal=sum(item["line_total"] for item in items if item["is_available"]),
                 is_valid=all(item["unavailable_reason"] is None for item in items))
 
 
-def validate_cart(db, cart, snapshot=None):
-    view = cart_view(db, cart)
+def validate_cart(db, cart, base_url, snapshot=None):
+    view = cart_view(db, cart, base_url)
     issues = []
-    expected = {item.sku_id: item.unit_price for item in snapshot} if snapshot is not None else {}
+    expected = {str(item.sku_id): item.unit_price for item in snapshot} if snapshot is not None else {}
     for item in view["items"]:
         reason = item["unavailable_reason"]
         if reason is not None:
@@ -202,7 +203,8 @@ def validate_cart(db, cart, snapshot=None):
                            else "SKU is unavailable for the requested quantity",
                            "old_value": item["quantity"], "new_value": item["available_quantity"]})
         old_price = expected.get(item["sku_id"], item["unit_price_at_add"])
-        if reason in {None, "OUT_OF_STOCK", "QUANTITY_REDUCED"} and old_price != item["unit_price"]:
+        compare_price = item["sku_id"] in expected or reason in {None, "OUT_OF_STOCK", "QUANTITY_REDUCED"}
+        if compare_price and old_price != item["unit_price"]:
             issues.append({"sku_id": item["sku_id"], "type": "PRICE_CHANGED", "message": "Price changed",
                            "old_value": old_price, "new_value": item["unit_price"]})
     return {"is_valid": not issues, "cart": view, "issues": issues}
@@ -222,7 +224,7 @@ def ensure_session_stock(db, sku_id, quantity, *, unavailable_status=409):
 
 @router.get("/cart")
 def get_cart(request: Request, db: DB):
-    return cart_view(db, load_cart(db, cart_key(request)))
+    return cart_view(db, load_cart(db, cart_key(request)), str(request.base_url))
 
 
 @router.delete("/cart", status_code=204)
@@ -245,7 +247,7 @@ def add_item(body: CartItemAdd, request: Request, db: DB):
         unit_price=price, line_total=quantity * price,
     )
     save_cart(db, key, cart)
-    return cart_view(db, cart)
+    return cart_view(db, cart, str(request.base_url))
 
 
 @router.patch("/cart/items/{sku_id}")
@@ -259,7 +261,7 @@ def update_item(sku_id: str, body: Quantity, request: Request, db: DB):
     cart["items"][sku_id].update(quantity=body.quantity, unit_price_at_add=price,
                                  unit_price=price, line_total=price * body.quantity)
     save_cart(db, key, cart)
-    return cart_view(db, cart)
+    return cart_view(db, cart, str(request.base_url))
 
 
 @router.delete("/cart/items/{sku_id}")
@@ -268,12 +270,12 @@ def remove_item(sku_id: str, request: Request, db: DB):
     cart = load_cart(db, key)
     cart["items"].pop(sku_id, None)
     save_cart(db, key, cart)
-    return cart_view(db, cart)
+    return cart_view(db, cart, str(request.base_url))
 
 
 @router.post("/cart/validate")
 def validate(request: Request, db: DB):
-    return validate_cart(db, load_cart(db, cart_key(request)))
+    return validate_cart(db, load_cart(db, cart_key(request)), str(request.base_url))
 
 
 @router.post("/cart/merge")
@@ -290,42 +292,46 @@ def merge(request: Request, db: DB):
                 cart["items"][sku_id] = item
         save_cart(db, key, cart)
         db.remove("carts", guest_key)
-    return cart_view(db, cart)
+    return cart_view(db, cart, str(request.base_url))
 
 
-def buyer_images(images):
+def buyer_images(images, base_url):
     valid = []
     for image in images:
         url = image["url"]
+        if not url or re.search(r'[\s<>"{}|\\^`]', url):
+            continue
         try:
+            url = urljoin(base_url, url)
             parts = urlsplit(url)
         except ValueError:
             continue
-        if parts.scheme and (parts.netloc or parts.path) and not re.search(r'[\s<>"{}|\\^`]', url):
-            valid.append(image)
+        if parts.scheme and (parts.netloc or parts.path):
+            valid.append(dict(image, url=url))
     offset = max(0, -min((image["ordering"] for image in valid), default=0))
     return [dict(image, ordering=image["ordering"] + offset) for image in valid]
 
 
-def buyer_sku(sku):
+def buyer_sku(sku, base_url):
     return {
         "id": sku["id"], "name": sku["name"], "sku_code": sku["article"],
         "price": b2b.final_price(sku), "old_price": sku["price"] if sku["discount"] else None,
         "available_quantity": sku["active_quantity"], "is_available": sku["active_quantity"] > 0,
         "in_stock": sku["active_quantity"] > 0,
-        "attributes": attributes(sku["characteristics"]), "images": buyer_images(sku["images"]),
+        "attributes": attributes(sku["characteristics"]), "images": buyer_images(sku["images"], base_url),
     }
 
 
-def product_card(db, product):
-    skus = [buyer_sku(sku) for sku in product["skus"]]
+def product_card(db, product, base_url):
+    skus = [buyer_sku(sku, base_url) for sku in product["skus"]]
     available = [sku for sku in skus if sku["is_available"]]
     cheapest = min(available or skus, key=lambda sku: sku["price"])
     category = db.get("categories", product["category_id"])
     return dict(
         id=product["id"], name=product["title"], slug=product["slug"], category=category,
         min_price=cheapest["price"], old_price=cheapest["old_price"], has_stock=bool(available),
-        images=buyer_images(product["images"]), seller={"id": product["seller_id"]}, rating=None, reviews_count=0,
+        images=buyer_images(product["images"], base_url), seller={"id": product["seller_id"]},
+        rating=None, reviews_count=0,
     )
 
 
@@ -366,7 +372,8 @@ def catalog_query(request, db, search, sort):
 def catalog(request: Request, db: DB, q: Annotated[str | None, Query(max_length=200)] = None,
             sort: str = "popularity", limit: Annotated[int, Query(ge=1, le=100)] = 20,
             offset: Annotated[int, Query(ge=0)] = 0):
-    return page([product_card(db, p) for p in catalog_query(request, db, q, sort)], limit, offset)
+    base_url = str(request.base_url)
+    return page([product_card(db, p, base_url) for p in catalog_query(request, db, q, sort)], limit, offset)
 
 
 @router.get("/catalog/facets")
@@ -382,10 +389,12 @@ def facets(request: Request, db: DB, q: str | None = None):
 
 
 @router.get("/catalog/products/{product_id}")
-def product_detail(product_id: str, db: DB):
+def product_detail(product_id: str, request: Request, db: DB):
     data = b2b.public_product(product_id, db)
-    return dict(product_card(db, data), description=data["description"],
-                attributes=attributes(data["characteristics"]), skus=[buyer_sku(s) for s in data["skus"]])
+    base_url = str(request.base_url)
+    return dict(product_card(db, data, base_url), description=data["description"],
+                attributes=attributes(data["characteristics"]),
+                skus=[buyer_sku(sku, base_url) for sku in data["skus"]])
 
 
 def owned(db, collection, key, buyer):
@@ -434,7 +443,7 @@ def order_view(order):
 
 
 def snapshot_issues(cart, items):
-    snapshot = b2b.item_quantities(items)
+    snapshot = {str(sku_id): quantity for sku_id, quantity in b2b.item_quantities(items).items()}
     expected = {key: item["quantity"] for key, item in cart["items"].items()}
     changed = [
         {"sku_id": sku_id, "type": "QUANTITY_REDUCED", "message": "Cart quantity changed",
@@ -446,7 +455,7 @@ def snapshot_issues(cart, items):
         seen = set()
         for item in items:
             if item.sku_id in seen:
-                changed.append({"sku_id": item.sku_id, "type": "QUANTITY_REDUCED",
+                changed.append({"sku_id": str(item.sku_id), "type": "QUANTITY_REDUCED",
                                 "message": "SKU occurs more than once in the cart snapshot"})
                 break
             seen.add(item.sku_id)
@@ -492,11 +501,12 @@ def checkout(body: Checkout, request: Request, db: DB):
     cart = load_cart(db, "buyer:" + buyer)
     if not cart["items"] and not body.items_snapshot:
         fail(400, "EMPTY_CART", "Cart is empty")
-    validation = validate_cart(db, cart, body.items_snapshot)
+    validation = validate_cart(db, cart, str(request.base_url), body.items_snapshot)
     if body.items_snapshot is not None:
         changed = snapshot_issues(cart, body.items_snapshot)
         if changed:
-            return JSONResponse(dict(validation, is_valid=False, issues=changed), status_code=422)
+            return JSONResponse(dict(validation, is_valid=False, issues=changed + validation["issues"]),
+                                status_code=422)
     if any(issue["type"] == "PRICE_CHANGED" for issue in validation["issues"]):
         return JSONResponse(validation, status_code=422)
     failures = reservation_failures(db, validation["cart"]["items"])
