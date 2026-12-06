@@ -13,6 +13,10 @@ from .storage import identifier, timestamp
 router = APIRouter(prefix="/api/v1")
 service_only = [Depends(service)]
 DB = Annotated[object, Depends(store, scope="function")]
+RFC3339_DATE_TIME = re.compile(
+    r"[0-9]{4}-[0-9]{2}-[0-9]{2}[Tt][0-9]{2}:[0-9]{2}:[0-9]{2}"
+    r"(?:\.[0-9]+)?(?:[Zz]|[+-][0-9]{2}:[0-9]{2})"
+)
 
 
 class Image(BaseModel):
@@ -99,8 +103,8 @@ class Decision(BaseModel):
     @field_validator("occurred_at", mode="before")
     @classmethod
     def require_date_time_string(cls, value):
-        if not isinstance(value, str):
-            raise ValueError("Expected a date-time string")
+        if not isinstance(value, str) or not RFC3339_DATE_TIME.fullmatch(value):
+            raise ValueError("Expected an RFC 3339 date-time")
         return value
 
     @model_validator(mode="after")
@@ -237,24 +241,25 @@ def create_sku(body: SKUCreate, request: Request, db: DB):
     if body.discount > body.price:
         fail(400, "INVALID_DISCOUNT", "Discount exceeds price")
     needs_review = product["status"] in {"MODERATED", "BLOCKED"}
-    ticket = ticket_for_product(db, product_id) if product["status"] == "ON_MODERATION" else None
+    first = not product["sku_ids"] and product["status"] == "CREATED"
+    ticket = ticket_for_product(db, product_id) if first or product["status"] == "ON_MODERATION" else None
+    replacing = first and ticket is not None
     resets_claim = ticket is not None and ticket["status"] == "IN_REVIEW"
-    previous = public_view(db, product) if needs_review or resets_claim else None
+    previous = public_view(db, product) if needs_review or replacing or resets_claim else None
     key, now = identifier(), timestamp()
     sku = db.save("skus", key, dict(data, id=key, created_at=now, updated_at=now,
         article=body.article or key, images=stamped(data["images"]),
         characteristics=stamped(data["characteristics"]), stock_quantity=0,
         active_quantity=0, reserved_quantity=0))
-    first = not product["sku_ids"] and product["status"] == "CREATED"
     product["sku_ids"].append(key)
     product["updated_at"] = now
     if first or needs_review:
         product["status"] = "ON_MODERATION"
     db.save("products", product_id, product)
-    if first:
-        publish_product(db, "PRODUCT_CREATED", product)
-    elif needs_review or resets_claim:
+    if needs_review or replacing or resets_claim:
         publish_product(db, "PRODUCT_EDITED", product, previous)
+    elif first:
+        publish_product(db, "PRODUCT_CREATED", product)
     elif ticket is not None and ticket["status"] == "PENDING":
         ticket.update(json_after=public_view(db, product), updated_at=now, revision=ticket["revision"] + 1)
         db.save("tickets", ticket["id"], ticket)

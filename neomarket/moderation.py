@@ -171,11 +171,14 @@ def review_ticket(db, ticket_id, moderator):
 def seller_report(ticket, report):
     field_path = report["field_path"]
     sku_id = report.get("sku_id")
-    if sku_id is None and (match := re.match(r"^(?:\$\.)?skus\[(\d+)\](?:\.|\[|$)", field_path)):
-        skus = ticket["json_after"].get("skus", [])
+    if sku_id is None and (match := re.match(r"^(?:\$\.)?skus\[([0-9]{1,9})\](?:\.|\[|$)", field_path)):
+        skus = ticket["json_after"].get("skus")
         index = int(match[1])
-        if index < len(skus):
-            sku_id = skus[index]["id"]
+        if isinstance(skus, list) and index < len(skus) and isinstance(skus[index], dict):
+            try:
+                sku_id = str(UUID(skus[index].get("id")))
+            except (TypeError, ValueError, AttributeError):
+                pass
     return {"field_name": field_path, "comment": report["message"], "sku_id": sku_id}
 
 

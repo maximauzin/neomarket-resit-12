@@ -177,6 +177,16 @@ def test_buyer_card_normalizes_image_ordering_without_changing_b2b(market):
     assert market.get_product(product)["images"][0]["ordering"] == -5
 
 
+def test_buyer_card_resolves_relative_product_and_variant_images(market):
+    product = market.product(images=[{"url": "/uploads/product.png"}])
+    market.sku(product, images=[{"url": "uploads/sku.png", "ordering": -1}])
+    market.approve(market.claim())
+    view = market.call("GET", B2C + f"/catalog/products/{product['id']}")
+    assert view["images"][0]["url"] == "http://testserver/uploads/product.png"
+    assert view["skus"][0]["images"][0]["url"] == "http://testserver/uploads/sku.png"
+    assert market.get_product(product)["images"][0]["url"] == "/uploads/product.png"
+
+
 def order_setup(market):
     _, sku = market.listing()
     market.add_cart(sku, 2)
@@ -243,6 +253,21 @@ def test_checkout_reports_changed_price_even_when_stock_is_zero(market):
     snapshot = [{"sku_id": sku["id"], "quantity": 2, "unit_price": 900}]
     validation = market.checkout(dict(details, items_snapshot=snapshot), status=422)
     assert {issue["type"] for issue in validation["issues"]} == {"PRICE_CHANGED", "OUT_OF_STOCK"}
+
+
+def test_checkout_with_deleted_product_reports_snapshot_price_mismatch_first(market):
+    product, sku = market.listing()
+    market.add_cart(sku)
+    market.call("DELETE", B2B + f"/products/{product['id']}", market.seller, 204)
+    details = market.checkout_details()
+    stale = {"sku_id": sku["id"].upper(), "quantity": 1, "unit_price": 800}
+    validation = market.checkout(dict(details, items_snapshot=[stale]), status=422)
+    assert {issue["type"] for issue in validation["issues"]} == {"PRODUCT_DELETED", "PRICE_CHANGED"}
+    assert {issue["sku_id"] for issue in validation["issues"]} == {sku["id"]}
+    invalid = dict(stale, sku_id="invalid")
+    error = market.checkout(dict(details, items_snapshot=[invalid]), status=400)
+    assert error["code"] == "INVALID_REQUEST"
+    assert market.records("orders") == [] and market.records("reservations") == []
 
 
 @pytest.mark.parametrize("target, reason", [("products", "PRODUCT_DELETED"), ("skus", "SKU_NOT_FOUND")])

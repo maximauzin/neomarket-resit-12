@@ -277,6 +277,8 @@ def test_moderation_event_accepts_null_field_reports_and_validates_body(market):
 
 @pytest.mark.parametrize("invalid", [
     {"product_id": "invalid"}, {"idempotency_key": "invalid"}, {"occurred_at": "yesterday"},
+    {"occurred_at": "1234567890"}, {"occurred_at": "2026-12-06 12:00:00Z"},
+    {"occurred_at": "2026-12-06T12:00Z"}, {"occurred_at": "2026-12-06T12:00:00+0500"},
     {"occurred_at": 123}, {"hard_block": "false"}, {"moderator_id": "invalid"},
     {"blocking_reason_id": None}, {"blocking_reason_id": "invalid"},
     {"field_reports": [{"field_name": "title", "comment": "Review", "sku_id": "invalid"}]},

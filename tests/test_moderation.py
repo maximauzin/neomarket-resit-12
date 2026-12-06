@@ -59,6 +59,20 @@ def test_adding_sku_after_claim_invalidates_review_and_updates_snapshot(market):
     assert market.approve(updated)["status"] == "APPROVED"
 
 
+def test_replacing_only_sku_refreshes_ticket_snapshot_before_approval(market):
+    product = market.product()
+    first = market.sku(product)
+    ticket = market.claim()
+    market.call("DELETE", B2B + f"/skus/{first['id']}", market.seller, 204)
+    market.approve(ticket, 409)
+    replacement = market.sku(product)
+    updated = market.claim()
+    assert updated["id"] == ticket["id"]
+    assert [sku["id"] for sku in updated["json_after"]["skus"]] == [replacement["id"]]
+    assert market.approve(updated)["status"] == "APPROVED"
+    assert market.get_product(product)["status"] == "MODERATED"
+
+
 @pytest.mark.parametrize("action,body", [("approve", {}), ("block", {"blocking_reason_ids": [HARD_REASON]})])
 @pytest.mark.parametrize("elapsed,status", [(29, 200), (30, 409)])
 def test_decision_obeys_thirty_minute_claim(market, monkeypatch, action, body, elapsed, status):
@@ -146,6 +160,23 @@ def test_seller_receives_explicit_and_snapshot_sku_reports(market):
                 json={"blocking_reason_ids": [SOFT_REASON], "field_reports": reports})
     seller_reports = market.get_product(product)["field_reports"]
     assert [r["sku_id"] for r in seller_reports] == [None, first["id"], second["id"]]
+
+
+@pytest.mark.parametrize("snapshot", [{}, {"skus": None}, {"skus": [{}]}, {"skus": [None]}, {"skus": [{"id": "bad"}]}])
+def test_hard_block_succeeds_when_snapshot_cannot_resolve_sku(market, snapshot):
+    product = market.product()
+    market.sku(product)
+    incoming(market, product, "PRODUCT_EDITED", seller_id=market.seller_id, json_after=snapshot)
+    ticket = market.claim()
+    result = market.call("POST", MOD + f"/tickets/{ticket['id']}/block", market.moderator, json={
+        "blocking_reason_ids": [HARD_REASON],
+        "field_reports": [{"field_path": "skus[0].images[0]", "message": "Invalid image"}],
+    })
+    seller_card = market.get_product(product)
+    assert result["status"] == seller_card["status"] == "HARD_BLOCKED"
+    assert seller_card["field_reports"] == [
+        {"sku_id": None, "field_name": "skus[0].images[0]", "comment": "Invalid image"},
+    ]
 
 
 def test_edited_event_on_hard_blocked_is_ignored(market):
