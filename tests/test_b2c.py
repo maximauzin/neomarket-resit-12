@@ -177,14 +177,22 @@ def test_buyer_card_normalizes_image_ordering_without_changing_b2b(market):
     assert market.get_product(product)["images"][0]["ordering"] == -5
 
 
-def test_buyer_card_resolves_relative_product_and_variant_images(market):
-    product = market.product(images=[{"url": "/uploads/product.png"}])
-    market.sku(product, images=[{"url": "uploads/sku.png", "ordering": -1}])
+def test_buyer_card_resolves_relative_images_and_omits_malformed_uris(market):
+    product = market.product(images=[
+        {"url": "/uploads/product%20photo.png"},
+        {"url": "/uploads/product%ZZ.png"},
+    ])
+    market.sku(product, images=[
+        {"url": "uploads/sku.png?v=%2f", "ordering": -1},
+        {"url": "https://example.com/sku.png?v=%2"},
+    ])
     market.approve(market.claim())
     view = market.call("GET", B2C + f"/catalog/products/{product['id']}")
-    assert view["images"][0]["url"] == "http://testserver/uploads/product.png"
-    assert view["skus"][0]["images"][0]["url"] == "http://testserver/uploads/sku.png"
-    assert market.get_product(product)["images"][0]["url"] == "/uploads/product.png"
+    assert [image["url"] for image in view["images"]] == ["http://testserver/uploads/product%20photo.png"]
+    assert [image["url"] for image in view["skus"][0]["images"]] == ["http://testserver/uploads/sku.png?v=%2f"]
+    seller_view = market.get_product(product)
+    assert seller_view["images"][1]["url"] == "/uploads/product%ZZ.png"
+    assert seller_view["skus"][0]["images"][1]["url"] == "https://example.com/sku.png?v=%2"
 
 
 def order_setup(market):
@@ -253,6 +261,7 @@ def test_checkout_reports_changed_price_even_when_stock_is_zero(market):
     snapshot = [{"sku_id": sku["id"], "quantity": 2, "unit_price": 900}]
     validation = market.checkout(dict(details, items_snapshot=snapshot), status=422)
     assert {issue["type"] for issue in validation["issues"]} == {"PRICE_CHANGED", "OUT_OF_STOCK"}
+    assert validation["cart"]["subtotal"] == validation["cart"]["items"][0]["line_total"] == 2000
 
 
 def test_checkout_with_deleted_product_reports_snapshot_price_mismatch_first(market):
@@ -264,6 +273,7 @@ def test_checkout_with_deleted_product_reports_snapshot_price_mismatch_first(mar
     validation = market.checkout(dict(details, items_snapshot=[stale]), status=422)
     assert {issue["type"] for issue in validation["issues"]} == {"PRODUCT_DELETED", "PRICE_CHANGED"}
     assert {issue["sku_id"] for issue in validation["issues"]} == {sku["id"]}
+    assert validation["cart"]["subtotal"] == validation["cart"]["items"][0]["line_total"] == 900
     invalid = dict(stale, sku_id="invalid")
     error = market.checkout(dict(details, items_snapshot=[invalid]), status=400)
     assert error["code"] == "INVALID_REQUEST"
