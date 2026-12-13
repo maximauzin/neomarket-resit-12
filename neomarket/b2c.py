@@ -187,7 +187,7 @@ def cart_view(db, cart, base_url):
     items = [item_view(db, item, base_url) for item in cart["items"].values()]
     metadata = {key: cart[key] for key in ("id", "updated_at") if cart.get(key) is not None}
     return dict(metadata, items=items, items_count=sum(item["quantity"] for item in items),
-                subtotal=sum(item["line_total"] for item in items if item["is_available"]),
+                subtotal=sum(item["line_total"] for item in items),
                 is_valid=all(item["unavailable_reason"] is None for item in items))
 
 
@@ -306,7 +306,7 @@ def buyer_images(images, base_url):
             parts = urlsplit(url)
         except ValueError:
             continue
-        if parts.scheme and (parts.netloc or parts.path):
+        if parts.scheme and (parts.netloc or parts.path) and not re.search(r"%(?![0-9A-Fa-f]{2})", url):
             valid.append(dict(image, url=url))
     offset = max(0, -min((image["ordering"] for image in valid), default=0))
     return [dict(image, ordering=image["ordering"] + offset) for image in valid]
