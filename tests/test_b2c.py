@@ -5,7 +5,7 @@ import pytest
 from conftest import B2B, B2C, SERVICE, actor
 from neomarket.api import fail
 from neomarket.b2c import B2BUnavailable, LocalB2B
-from neomarket.main import retry_pending
+from neomarket.main import DEFAULT_CATEGORY, retry_pending
 from test_b2b import decision, quantities, stock_request
 
 
@@ -95,25 +95,68 @@ def test_guest_cart_merged_on_login(market):
 
 def test_catalog_returns_filtered_sorted_products(market):
     product = market.product(characteristics=[{"name": "color", "value": "red"}])
-    market.sku(product, price=200)
+    sku = market.sku(product, price=250, discount=50)
     market.approve(market.claim())
     expensive, _ = market.listing(characteristics=[{"name": "color", "value": "red"}])
     market.listing(characteristics=[{"name": "color", "value": "blue"}])
+    market.listing(stock=0, characteristics=[{"name": "color", "value": "red"}])
+    market.add_cart(sku)
+    params = {"category_id": DEFAULT_CATEGORY, "sort": "price_asc", "filters[color]": "red", "limit": 1}
+    first = market.call("GET", B2C + "/products", market.buyer, params=params)
+    second = market.call("GET", B2C + "/products", params=dict(params, offset=1))
+    assert first["total_count"] == second["total_count"] == 2
+    assert first["offset"] == 0 and second["offset"] == 1
+    assert first["items"] == [{
+        "id": product["id"], "title": product["title"], "image": product["images"][0]["url"],
+        "price": 200, "in_stock": True, "is_in_cart": True,
+    }]
+    assert [item["id"] for item in second["items"]] == [expensive["id"]]
     data = market.call("GET", B2C + "/catalog/products",
                        params={"sort": "price_asc", "filter[attributes][color]": "red"})
     assert [item["id"] for item in data["items"]] == [product["id"], expensive["id"]]
 
 
 def test_facets_return_counts_per_filter_value(market):
-    for color in ("red", "blue", "red"):
-        market.listing(characteristics=[{"name": "color", "value": color}])
-    [facet] = market.call("GET", B2C + "/catalog/facets")["facets"]
-    assert facet["name"] == "color"
+    for brand, color, stock in (("A", "red", 5), ("A", "blue", 5), ("A", "red", 5),
+                                ("A", "green", 0), ("B", "red", 5)):
+        market.listing(stock=stock, characteristics=[{"name": "color", "value": color},
+                                                     {"name": "brand", "value": brand}])
+    result = market.call("GET", B2C + "/catalog/facets",
+                         params={"category_id": DEFAULT_CATEGORY, "filters[brand]": "A", "limit": 1})
+    assert result["category_id"] == DEFAULT_CATEGORY
+    facet = next(item for item in result["facets"] if item["name"] == "color")
     assert {item["value"]: item["count"] for item in facet["values"]} == {"red": 2, "blue": 1}
+    for filters in ({"brand": "A"}, {"filters": '{"brand":["A"]}'}):
+        data = market.call("GET", B2C + "/catalog/facets", params={"category_id": DEFAULT_CATEGORY} | filters)
+        assert data == result
+
+
+def test_catalog_empty_and_unknown_categories_and_invalid_facet_filters(market):
+    empty = market.call("GET", B2C + "/products", params={"category_id": DEFAULT_CATEGORY})
+    assert empty == {"items": [], "total_count": 0, "offset": 0, "limit": 20}
+    for path in ("/products", "/catalog/facets"):
+        market.call("GET", B2C + path, status=404, params={"category_id": str(uuid4())})
+    market.call("GET", B2C + "/catalog/facets", status=400)
+    market.call("GET", B2C + "/catalog/facets", status=400,
+                params={"category_id": DEFAULT_CATEGORY, "filters": '["brand"]'})
+
+
+def test_catalog_discount_sort_keeps_products_without_an_image(market):
+    plain, _ = market.listing()
+    discounted = market.product(images=[])
+    market.sku(discounted, price=500, discount=100)
+    market.approve(market.claim())
+    listing = market.call("GET", B2C + "/products", params={"sort": "discount_desc"})
+    assert [item["id"] for item in listing["items"]] == [discounted["id"], plain["id"]]
+    assert listing["items"][0]["price"] == 400
+    assert listing["items"][0]["image"].startswith("data:image/gif;base64,")
 
 
 def test_invalid_sort_returns_400(market):
-    market.call("GET", B2C + "/catalog/products?sort=unknown", status=400)
+    error = market.call("GET", B2C + "/products?sort=unknown", status=400)
+    assert error["code"] == "INVALID_REQUEST"
+    assert all(value in error["message"] for value in
+               ("rating", "popularity", "price_asc", "price_desc", "date_desc", "discount_desc"))
 
 
 def unavailable(*args, **kwargs):
@@ -126,7 +169,8 @@ def b2c_app(market):
 
 def test_b2b_unavailable_returns_502(market, monkeypatch):
     monkeypatch.setattr(b2c_app(market).state.b2b, "catalog", unavailable)
-    market.call("GET", B2C + "/catalog/products", status=502)
+    market.call("GET", B2C + "/products", status=502)
+    market.call("GET", B2C + "/catalog/facets", status=502, params={"category_id": DEFAULT_CATEGORY})
 
 
 def test_product_card_returns_full_data_with_skus(market):

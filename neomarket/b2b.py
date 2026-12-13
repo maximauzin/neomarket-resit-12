@@ -326,7 +326,7 @@ def final_price(sku):
 
 def service_catalog(db, *, category_id=None, search=None, min_price=None, max_price=None,
                     seller_id=None, filters=None, sort="created_desc"):
-    if sort not in {"price_asc", "price_desc", "created_desc", "popular"}:
+    if sort not in {"price_asc", "price_desc", "created_desc", "popular", "rating", "discount_desc"}:
         fail(400, "INVALID_SORT", "Unsupported sort")
     products = []
     for product in db.all("products"):
@@ -338,19 +338,21 @@ def service_catalog(db, *, category_id=None, search=None, min_price=None, max_pr
             continue
         if search and search.casefold() not in (product["title"] + " " + product["description"]).casefold():
             continue
-        sku_prices = [
-            final_price(sku) for sku in product_skus(db, product) if sku["active_quantity"] > 0
-        ]
-        lowest = min(sku_prices)
+        stocked = [sku for sku in product_skus(db, product) if sku["active_quantity"] > 0]
+        lowest = min(final_price(sku) for sku in stocked)
         if (min_price is not None and lowest < min_price) or (max_price is not None and lowest > max_price):
             continue
         values = attributes(product["characteristics"])
         if filters and any(values.get(key) not in choices for key, choices in filters.items()):
             continue
-        products.append(dict(public_view(db, product), min_price=lowest))
+        products.append(dict(
+            public_view(db, product), min_price=lowest, rating=product.get("rating") or 0,
+            popularity=product.get("popularity") or 0, max_discount=max(sku["discount"] for sku in stocked),
+        ))
     sort_key = {"price_asc": "min_price", "price_desc": "min_price",
-                "created_desc": "created_at", "popular": "created_at"}[sort]
-    return sorted(products, key=lambda product: (product[sort_key], product["id"]),
+                "created_desc": "created_at", "popular": "popularity",
+                "rating": "rating", "discount_desc": "max_discount"}[sort]
+    return sorted(products, key=lambda product: (product[sort_key], product["created_at"], product["id"]),
                   reverse=sort != "price_asc")
 
 
