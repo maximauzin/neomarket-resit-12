@@ -1,3 +1,4 @@
+import json
 import re
 import sqlite3
 from datetime import datetime, timedelta, timezone
@@ -10,7 +11,7 @@ from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 
 from . import b2b
-from .api import attributes, fail, page, principal, service
+from .api import attributes, fail, page, principal, require_service_key, service
 from .b2b import DB, InventoryItem
 from .storage import identifier, timestamp
 
@@ -21,6 +22,11 @@ ADDRESS_LIMITS = {
 }
 PHONE_PATTERN = r"^\+?[0-9]{10,15}$"
 CARD_LAST4_PATTERN = r"^[0-9]{4}$"
+CATALOG_SORTS = {
+    "rating": "rating", "popularity": "popular", "price_asc": "price_asc",
+    "price_desc": "price_desc", "date_desc": "created_desc", "discount_desc": "discount_desc",
+}
+EMPTY_PRODUCT_IMAGE = "data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7"
 
 
 class B2BUnavailable(Exception):
@@ -28,7 +34,15 @@ class B2BUnavailable(Exception):
 
 
 class LocalB2B:
-    catalog = staticmethod(b2b.service_catalog)
+    def __init__(self, service_key):
+        self.service_key = service_key
+
+    def catalog(self, db, *, headers, category_id=None, **options):
+        require_service_key(headers.get("X-Service-Key", ""), self.service_key)
+        if category_id and not db.get("categories", category_id):
+            fail(404, "NOT_FOUND", "Category not found")
+        return b2b.service_catalog(db, category_id=category_id, **options)
+
     reserve = staticmethod(b2b.reserve_stock)
     unreserve = staticmethod(b2b.release_stock)
 
@@ -335,35 +349,62 @@ def product_card(db, product, base_url):
     )
 
 
-def catalog_filters(request):
+def catalog_filters(request, *, facet_query=False):
     params = request.query_params
     filters = {}
+    if "filters" in params:
+        try:
+            filters = json.loads(params["filters"])
+        except ValueError:
+            fail(400, "INVALID_FILTERS", "Expected a JSON filter object")
+        if not isinstance(filters, dict) or any(
+            not isinstance(value, (str, int, float, bool))
+            for entry in filters.values()
+            for value in (entry if isinstance(entry, list) else [entry])
+        ):
+            fail(400, "INVALID_FILTERS", "Expected scalar filter values")
+    reserved = {"category_id", "seller_id", "price_min", "price_max", "filters", "q", "search", "sort", "limit", "offset"}
     for key in params:
-        prefix = "filter[attributes]["
-        if key.startswith(prefix) and key.endswith("]"):
-            filters[key[len(prefix):-1]] = params.getlist(key)
+        for prefix in ("filters[", "filter[attributes]["):
+            if key.startswith(prefix) and key.endswith("]"):
+                filters[key[len(prefix):-1]] = params.getlist(key)
+                break
+        else:
+            if facet_query and key not in reserved and "[" not in key:
+                filters[key] = params.getlist(key)
     try:
         prices = {
-            name: int(params[f"filter[{name}]"]) if f"filter[{name}]" in params else None
+            name: int(value) if (value := params.get(name, params.get(f"filter[{name}]"))) is not None else None
             for name in ("price_min", "price_max")
         }
     except ValueError:
         fail(400, "INVALID_FILTERS", "Prices must be integers")
     if any(value is not None and value < 0 for value in prices.values()):
         fail(400, "INVALID_FILTERS", "Prices must be non-negative")
-    return dict(category_id=params.get("filter[category_id]"), seller_id=params.get("filter[seller_id]"),
+    if prices["price_min"] is not None and prices["price_max"] is not None and prices["price_min"] > prices["price_max"]:
+        fail(400, "INVALID_FILTERS", "Minimum price must not exceed maximum price")
+    identifiers = {}
+    for name in ("category_id", "seller_id"):
+        value = params.get(name, params.get(f"filter[{name}]"))
+        try:
+            identifiers[name] = str(UUID(value)) if value is not None else None
+        except ValueError:
+            fail(400, "INVALID_FILTERS", f"{name} must be a UUID")
+    return dict(**identifiers,
                 min_price=prices["price_min"], max_price=prices["price_max"],
                 filters=b2b.filter_values(filters))
 
 
-def catalog_query(request, db, search, sort):
-    sorts = {"price_asc": "price_asc", "price_desc": "price_desc",
-             "popularity": "popular", "new": "created_desc"}
+def catalog_query(request, db, search, sort, *, legacy=False, facet_query=False):
+    sorts = dict(CATALOG_SORTS, new="created_desc") if legacy else CATALOG_SORTS
     if sort not in sorts:
-        fail(400, "INVALID_SORT", "Unsupported sort")
+        fail(400, "INVALID_SORT" if legacy else "INVALID_REQUEST",
+             f"Invalid sort parameter. Allowed: {', '.join(sorts)}")
     try:
-        return request.app.state.b2b.catalog(db, search=search, sort=sorts[sort],
-                                             **catalog_filters(request))
+        return request.app.state.b2b.catalog(
+            db, headers={"X-Service-Key": request.app.state.service_key}, search=search,
+            sort=sorts[sort], **catalog_filters(request, facet_query=facet_query),
+        )
     except B2BUnavailable:
         fail(502, "B2B_UNAVAILABLE", "Product catalog is temporarily unavailable")
 
@@ -373,17 +414,38 @@ def catalog(request: Request, db: DB, q: Annotated[str | None, Query(max_length=
             sort: str = "popularity", limit: Annotated[int, Query(ge=1, le=100)] = 20,
             offset: Annotated[int, Query(ge=0)] = 0):
     base_url = str(request.base_url)
-    return page([product_card(db, p, base_url) for p in catalog_query(request, db, q, sort)], limit, offset)
+    return page([product_card(db, p, base_url) for p in catalog_query(request, db, q, sort, legacy=True)],
+                limit, offset)
+
+
+@router.get("/products")
+def list_products(request: Request, db: DB, search: Annotated[str | None, Query(min_length=3, max_length=255)] = None,
+                  sort: str = "rating", limit: Annotated[int, Query(ge=1, le=100)] = 20,
+                  offset: Annotated[int, Query(ge=0)] = 0):
+    products = catalog_query(request, db, search, sort)
+    result = page(products, limit, offset)
+    cart_product_ids = set()
+    if request.headers.get("Authorization") or request.headers.get("X-Session-Id"):
+        cart_product_ids = {item.get("product_id") for item in load_cart(db, cart_key(request))["items"].values()}
+    items = []
+    base_url = str(request.base_url)
+    for product in result["items"]:
+        images = buyer_images(product["images"], base_url)
+        cover = min(images, key=lambda image: image["ordering"], default={"url": EMPTY_PRODUCT_IMAGE})
+        items.append(dict(id=product["id"], title=product["title"], image=cover["url"], price=product["min_price"],
+                          in_stock=True, is_in_cart=product["id"] in cart_product_ids))
+    return dict(result, items=items)
 
 
 @router.get("/catalog/facets")
-def facets(request: Request, db: DB, q: str | None = None):
+def facets(request: Request, db: DB, category_id: UUID, q: str | None = None):
     counts = {}
-    for product in catalog_query(request, db, q, "new"):
+    for product in catalog_query(request, db, q, "date_desc", facet_query=True):
         for name, value in attributes(product["characteristics"]).items():
             by_value = counts.setdefault(name, {})
             by_value[value] = by_value.get(value, 0) + 1
-    return {"facets": [{"name": key, "values": [{"value": value, "count": count}
+    return {"category_id": str(category_id),
+            "facets": [{"name": key, "values": [{"value": value, "count": count}
                          for value, count in sorted(values.items())]}
                         for key, values in sorted(counts.items())]}
 

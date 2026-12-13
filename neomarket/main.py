@@ -58,7 +58,7 @@ def create_app(db_path=None, *, jwt_secret=None, service_key=None, gateway=None)
         raise RuntimeError("JWT and service secrets must differ")
     database = Database(db_path or Path(os.environ.get("NEOMARKET_DB", "neomarket.sqlite3")))
     configure_database(database)
-    gateway = gateway or b2c.LocalB2B()
+    gateway = gateway or b2c.LocalB2B(service_key)
 
     @asynccontextmanager
     async def lifespan(app):
@@ -73,7 +73,8 @@ def create_app(db_path=None, *, jwt_secret=None, service_key=None, gateway=None)
     app = FastAPI(title="NeoMarket", lifespan=lifespan)
     validation_statuses = {
         "b2b": {"moderation_event": 400},
-        "b2c": {"add_address": 400, "add_item": 400, "checkout": 400},
+        "b2c": {"add_address": 400, "add_item": 400, "checkout": 400,
+                "list_products": 400, "facets": 400},
         "moderation": {"approve": 400, "block": 400},
     }
     for slug, module in (("b2b", b2b), ("b2c", b2c), ("moderation", moderation)):

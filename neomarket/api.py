@@ -51,9 +51,11 @@ def principal(request, role):
 
 
 def service(request: Request):
-    supplied = request.headers.get("X-Service-Key", "").encode()
-    expected = request.app.state.service_key.encode()
-    if not supplied or not hmac.compare_digest(supplied, expected):
+    require_service_key(request.headers.get("X-Service-Key", ""), request.app.state.service_key)
+
+
+def require_service_key(supplied, expected):
+    if not supplied or not hmac.compare_digest(supplied.encode(), expected.encode()):
         fail(401, "UNAUTHORIZED", "Invalid service key")
 
 
